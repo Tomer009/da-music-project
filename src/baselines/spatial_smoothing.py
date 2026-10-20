@@ -134,15 +134,17 @@ class SpatiallySmoothedMUSIC(nn.Module):
                 d=self.array.d,
                 wavelength=self.array.wavelength,
                 c=self.array.c,
-            )
+            ).to(self.grid.device)
             music = ClassicalMUSIC(
                 array=sub_ula,
                 num_sources=self.num_sources,
                 grid=self.grid,
                 angle_domain=self.angle_domain,
                 refine_peaks=self.refine_peaks,
-            )
+            ).to(self.grid.device)
             self._virtual_music_cache[P] = music
+        else:
+            self._virtual_music_cache[P] = self._virtual_music_cache[P].to(self.grid.device)
         return self._virtual_music_cache[P]
 
     def smooth_covariance(

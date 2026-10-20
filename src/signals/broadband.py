@@ -287,7 +287,8 @@ class BroadbandGenerator(BaseSignalGenerator):
         # Default random carrier frequencies in [0.1 * fs, 0.45 * fs]
         f_min = 0.1 * fs
         f_max = 0.45 * fs
-        rand_u = torch.rand((B, D), generator=rng, dtype=real_dtype, device=device)
+        alloc_device = rng.device if rng is not None else device
+        rand_u = torch.rand((B, D), generator=rng, dtype=real_dtype, device=alloc_device).to(device=device)
         return f_min + (f_max - f_min) * rand_u
 
     def _synthesize_multi_carrier(

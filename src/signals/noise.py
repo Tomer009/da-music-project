@@ -124,7 +124,7 @@ class AWGNGenerator(BaseNoiseGenerator):
 
         # For reproducibility across device types (CPU/GPU)
         gen_device = generator.device if generator is not None else None
-        alloc_device = gen_device if (generator is not None and str(gen_device) != "cpu") else device
+        alloc_device = gen_device if generator is not None else device
 
         # Generate real and imaginary components
         zr = torch.randn(shape, generator=generator, dtype=real_dtype, device=alloc_device)
