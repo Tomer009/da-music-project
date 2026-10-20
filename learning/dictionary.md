@@ -4,103 +4,90 @@ A living reference dictionary for Tomer & Ayala's 4th-Year EE Project on **Deep-
 
 ---
 
-## 📡 1. Array Signal Processing & Physics Foundations
+## 📡 1. Signal Processing & Array Physics
 
 ### **DoA (Direction of Arrival)**
-* **Definition**: The spatial direction $(\theta, \phi)$ from which an electromagnetic or acoustic wavefront impinges upon a sensor array.
-* **Notation**: $\theta$ (azimuth, usually $\in [-\pi/2, \pi/2]$ or $[0, 2\pi)$), $\alpha$ or $\phi$ (elevation).
-* **Significance**: The primary parameter to estimate in radar, sonar, seismic monitoring, and wireless communications.
+* **Definition**: The geometric angle $(\theta, \phi)$ from which an incoming wavefront hits the array.
+* **Notation**: $\theta$ (azimuth, usually in $[-\pi/2, \pi/2]$ or $[0, 2\pi)$), $\alpha$ or $\phi$ (elevation).
 
-### **ULA (Uniform Linear Array)**
-* **Definition**: A 1D array of $M$ identical sensor elements positioned along a straight line with uniform inter-element spacing $\Delta m$.
-* **Standard Spacing**: $\Delta m = \lambda_{\min} / 2$ to prevent spatial aliasing (the spatial Nyquist criterion).
-* **Steering Vector**: $\mathbf{a}(\psi) = [1, e^{-j \pi \sin\psi}, \dots, e^{-j \pi (M-1) \sin\psi}]^T$ (when $\Delta m = \lambda/2$).
+### **Impinging (Impinging Wavefronts / Signals)**
+* **Plain Meaning**: "Hitting" or "striking" the array from the outside.
+* **Physics Meaning**: Waves radiating from distant emitters (e.g. radar reflections, acoustic speakers, seismic earthquake epicenters) that travel through the medium and physically collide with/are detected by the array sensors.
 
-### **Spatial Nyquist Criterion & Spatial Aliasing (Grating Lobes)**
-* **Concept**: If sensor spacing $\Delta m > \lambda/2$, phase shifts between sensors exceed $2\pi$, causing ambiguous spatial peaks (grating lobes) where the array cannot distinguish between two distinct directions.
+### **Wavefront**
+* **Definition**: The continuous spatial surface connecting all points of a wave having identical phase at a given instant. In far-field scenarios, spherical wavefronts flatten out and arrive as **plane waves**.
 
-### **Steering Vector (Array Manifold Vector)**
-* **Definition**: A complex vector $\mathbf{a}(\theta) \in \mathbb{C}^M$ characterizing the relative phase shifts and amplitudes observed across the $M$ array sensors due to a plane wave arriving from angle $\theta$.
-* **Formula**: $a_m(\theta, f) = \exp(-j 2\pi f \tau_m(\theta)) = \exp\left(-j \frac{2\pi f}{c} \mathbf{r}_m \cdot \mathbf{u}(\theta)\right)$.
+### **Far-Field Region**
+* **Definition**: The region where the distance $r$ from the source to the array is much larger than the array aperture $D_{\text{array}}$ ($r \gg \frac{2 D_{\text{array}}^2}{\lambda}$).
+* **Consequence**: Waves arrive as parallel straight lines (plane waves). If sources were in the "near-field", waves would arrive curved (spherical), requiring estimation of both *distance* and *angle*.
 
 ### **Snapshots ($T$)**
-* **Definition**: The number of temporal samples $t = 1, \dots, T$ recorded simultaneously across the $M$ sensors.
+* **Definition**: The number of simultaneous time samples $t = 1, \dots, T$ collected across all sensors.
 * **Impact**:
-  * As $T \to \infty$, the sample covariance $\hat{\mathbf{R}}_X = \frac{1}{T} \mathbf{X} \mathbf{X}^H$ converges to the true ensemble covariance $\mathbf{R}_X$.
-  * For low $T$ (e.g. $T < 20$), sample covariance deviates significantly from $\mathbf{R}_X$, degrading classical algorithms.
+  * Large $T$ ($T \to \infty$): The empirical covariance $\frac{1}{T}\mathbf{X}\mathbf{X}^H$ converges to the true ensemble covariance.
+  * Low $T$ ($T < 20$): Empirical covariance is noisy and biased; classical algorithms degrade sharply.
+
+### **Narrowband vs. Broadband (Why Delays become Phase Shifts)**
+* **Narrowband**: Bandwidth $B$ is very small compared to carrier frequency $f_c$ ($B \ll f_c$). Time delay $\tau$ across the array causes a simple phase shift: $s(t - \tau) \approx s(t) e^{-j 2\pi f_c \tau}$.
+* **Broadband**: Signals span many frequencies ($B \sim f_c$). A single constant phase shift is no longer valid. In the time domain, propagation delay is a time shift $s(t - \tau)$ (convolution in time), which translates in the frequency domain to a frequency-dependent phase: $S(f) e^{-j 2\pi f \tau}$. Multiple frequencies arrive simultaneously, each experiencing a different phase shift across the sensors!
+
+### **Closely Spaced Signals**
+* Two signals whose angle difference $\Delta \theta = |\theta_1 - \theta_2|$ is smaller than the beamwidth of the array aperture ($\approx \frac{\lambda}{M \Delta m}$). Classical beamformers merge them into one blurry peak; MUSIC can separate them only at high SNR and sufficient snapshots.
+
+### **Unbiased Estimator ("Unbiased compared to what?")**
+* An estimator $\hat{\theta}$ is **unbiased** if its expected value equals the true angle: $\mathbb{E}[\hat{\theta}] = \theta_{\text{true}}$.
+* "Asymptotically unbiased" means as the number of snapshots $T \to \infty$, the systematic error (bias) goes to zero.
 
 ---
 
 ## 🧮 2. Subspace Methods & Linear Algebra
 
-### **Signal Subspace vs. Noise Subspace**
-* **Ensemble Covariance**: $\mathbf{R}_X = \mathbf{A} \mathbf{R}_S \mathbf{A}^H + \sigma^2 \mathbf{I}$.
-* **Signal Subspace ($\mathbf{E}_S \in \mathbb{C}^{M \times D}$)**: Spanned by the columns of the steering matrix $\mathbf{A}(\boldsymbol{\theta})$ (the $D$ eigenvectors corresponding to the $D$ largest eigenvalues).
-* **Noise Subspace ($\mathbf{E}_N \in \mathbb{C}^{M \times (M-D)}$)**: The orthogonal complement of the signal subspace (the $M-D$ eigenvectors corresponding to minimal eigenvalues $\approx \sigma^2$).
-* **Orthogonality Condition**: $\mathbf{E}_N^H \mathbf{a}(\theta_d) = \mathbf{0}$ for every true source angle $\theta_d$.
+### **Model-Based (MB) vs. Data-Driven (DD)**
+* **MB (Model-Based)**: Derives an algorithm entirely from mathematical physics equations and statistical assumptions (e.g. assuming AWGN, plane waves, known sensor positions, uncorrelated signals). Examples: MUSIC, ESPRIT, Bartlett Beamformer.
+  * *Why they also use data*: They take measured sensor readings $\mathbf{X}$ as input, but their calculation rules are 100% analytically fixed by the model.
+* **DD (Data-Driven)**: Learns the mapping from inputs to outputs from a dataset of training examples using neural networks without needing exact closed-form physical equations.
+* **Hybrid MB/DD (like DA-MUSIC)**: Combines the best of both: uses deep learning to learn the fragile parts (covariance estimation) while preserving the interpretable physical backbone (EVD, steering vectors, spectrum).
 
-### **EVD (Eigenvalue Decomposition)**
-* **Definition**: Factorizing a Hermitian matrix $\mathbf{R} = \mathbf{V} \boldsymbol{\Lambda} \mathbf{V}^H$ where $\boldsymbol{\Lambda} = \operatorname{diag}(\lambda_1, \dots, \lambda_M)$ and $\mathbf{V} = [\mathbf{v}_1, \dots, \mathbf{v}_M]$.
-* **Sorting Convention**: In Hermitian solvers (`torch.linalg.eigh`), eigenvalues are sorted in **ascending order**:
-  $$\lambda_1 \le \lambda_2 \le \dots \le \lambda_{M-D} \le \dots \le \lambda_M$$
-  * Minimal $M-D$ eigenvalues: Noise subspace $\mathbf{E}_N = \mathbf{V}[:, :M-D]$.
-  * Maximal $D$ eigenvalues: Signal subspace $\mathbf{E}_S = \mathbf{V}[:, M-D:]$.
+### **Surrogate (Surrogate Covariance Matrix)**
+* **Plain Meaning**: A "stand-in", "proxy", or "substitute".
+* **DA-MUSIC Meaning**: Instead of calculating the raw empirical covariance $\hat{\mathbf{R}} = \frac{1}{T}\mathbf{X}\mathbf{X}^H$ (which collapses when signals are coherent or broadband), a neural network predicts a **surrogate** (pseudo) covariance matrix $\tilde{\mathbf{R}}$. It mimics a clean, decorrelated covariance matrix specifically tailored to make downstream MUSIC succeed.
 
-### **MUSIC (Multiple Signal Classification)**
-* **Principle**: Explores the orthogonality between steering vectors and the noise subspace.
-* **Spatial Pseudo-Spectrum**:
-  $$P_{\text{MUSIC}}(\psi) = \frac{1}{\mathbf{a}^H(\psi) \mathbf{E}_N \mathbf{E}_N^H \mathbf{a}(\psi)} = \frac{1}{\|\mathbf{E}_N^H \mathbf{a}(\psi)\|^2}$$
-* **Peaks**: When $\psi \to \theta_d$, the denominator approaches 0, producing sharp pseudo-spectrum peaks at true DoAs.
+### **Coherent Signal Subspace (CSS)**
+* **Definition**: A coherent broadband array processing technique. It breaks broadband signals into frequency bins, then uses mathematical focusing transformation matrices $\mathbf{T}_b$ to transform and align the signal subspaces of all bins into a single surrogate narrowband covariance matrix at a reference frequency $f_0$.
 
-### **Beamforming (Conventional / Bartlett & MVDR / Capon)**
-* **Bartlett**: $P_{\text{CBF}}(\psi) = \frac{\mathbf{a}^H(\psi) \mathbf{R} \mathbf{a}(\psi)}{\mathbf{a}^H(\psi)\mathbf{a}(\psi)}$. Steers beam in direction $\psi$; wide mainlobe, poor resolution.
-* **Capon / MVDR**: $P_{\text{MVDR}}(\psi) = \frac{1}{\mathbf{a}^H(\psi) \mathbf{R}^{-1} \mathbf{a}(\psi)}$. Minimizes total power while constraining unit gain in direction $\psi$; sharper than Bartlett, but sensitive to steering mismatches.
+### **Spatial Smoothing (FBSS)**
+* **Definition**: Dividing an array into overlapping subarrays and averaging their covariance matrices. This breaks the correlation of coherent signals and restores the rank of the signal covariance matrix.
+
+### **FTMR (Full-Row Toeplitz Matrix Reconstruction)**
+* A mathematical technique (used in paper citation [28]) that reconstructs a Toeplitz-structured covariance matrix to decorrelate coherent signals before running EVD.
 
 ---
 
-## ⚡ 3. Signal Coherence & Broadband Extensions
+## 🧠 3. Machine Learning & Neural Network Architectures
 
-### **Coherent Signals vs. Incoherent (Uncorrelated) Signals**
-* **Incoherent**: Incident signals $s_1(t), \dots, s_D(t)$ are statistically independent. The source covariance matrix $\mathbf{R}_S$ is full rank ($\operatorname{rank}(\mathbf{R}_S) = D$). Classical MUSIC succeeds.
-* **Coherent (Multipath / Jamming)**: Incident signals are exact replicas of each other with deterministic attenuation and phase shifts ($s_d(t) = c_d s_1(t)$). $\operatorname{rank}(\mathbf{R}_S) = 1$.
-  * **Failure Mechanism**: The signal subspace collapses to dimension 1. Classical MUSIC treats the remaining $D-1$ signal dimensions as noise, failing to resolve the sources.
+### **Model-Agnostic**
+* A neural network or algorithm that **makes no assumptions** about the underlying physical model or array geometry. It treats the physical system as an arbitrary black box.
 
-### **Spatial Smoothing (FBSS: Forward-Backward Spatial Smoothing)**
-* **Classical Solution to Coherent Signals**: Divides an $M$-element ULA into $P$ overlapping subarrays of size $L$.
-* Averages subarray covariances $\mathbf{R}_f$ and backward conjugate $\mathbf{R}_b = \boldsymbol{\Pi} \mathbf{R}_f^* \boldsymbol{\Pi}$, restoring rank up to $P$ coherent signals at the expense of reducing effective aperture from $M$ to $L$.
+### **Dense NN (DNN / MLP / Fully Connected)**
+* Standard neural network where every neuron in layer $l$ is connected to every neuron in layer $l+1$. Good for general non-linear transformations, but has many parameters and does not exploit spatial/temporal locality.
 
-### **Broadband Signals & CSS (Coherent Signal Subspace)**
-* **Narrowband**: Bandwidth is small enough that propagation delay across array aperture is negligible compared to carrier period ($B \cdot \tau_{\max} \ll 1$).
-* **Broadband**: Delay cannot be approximated by a single phase shift. Requires frequency decomposition (STFT / subbands).
-* **CSS Focusing**: Uses transformation matrices $\mathbf{T}_b$ to focus subband covariances $\mathbf{R}(f_b)$ to a single focusing frequency $f_0$: $\mathbf{R}_{\text{focus}} = \sum \alpha_b \mathbf{T}_b \mathbf{R}(f_b) \mathbf{T}_b^H$.
+### **Convolutional NN (CNN)**
+* A neural network using sliding filters (kernels) to exploit spatial or temporal translation invariance and local neighborhood structure.
 
----
+### **Sparse-Connected NN**
+* A neural network where connections between layers are pruned or restricted, so neurons only connect to a small subset of inputs (reducing parameters and preventing overfitting).
 
-## 🌍 4. Geophysics & Seismic Array Terms (GERES / Soreq)
+### **U-Net Architecture**
+* An encoder-decoder architecture with "skip connections" that transfer high-resolution feature maps from contracting layers directly to expanding layers. Originally designed for biomedical image segmentation; in DoA, used to map raw sensor maps directly to continuous angular spatial spectra.
 
-### **GERES Array (German Experimental Seismic System)**
-* **Location**: Bavarian Forest, Germany (IMS Station PS19).
-* **Layout**: 25 vertical short-period seismometer stations arranged in 4 concentric rings (A, B, C, D) around a central site (GEA0). Aperture $\approx 4\text{ km}$.
-* **Sampling Rate**: $40\text{ Hz}$.
+### **ResNet (Residual Neural Network)**
+* A deep CNN using "residual skip connections" ($\mathbf{y} = \mathcal{F}(\mathbf{x}) + \mathbf{x}$), allowing gradients to flow directly through hundreds of layers without vanishing or exploding.
 
-### **Slowness Vector ($s$ or $\mathbf{p}$)**
-* **Definition**: Reciprocal of velocity, representing wave propagation delay per unit distance.
-* **Apparent Horizontal Slowness**: $\mathbf{s} = [p_x, p_y]^T$ (typically in $\text{s/km}$ or $\text{s/m}$).
-  * Magnitude: $u = \|\mathbf{s}\| = \frac{\sin\theta_{\text{inc}}}{v_{\text{medium}}}$ where $\theta_{\text{inc}}$ is incidence angle.
-  * Back-Azimuth ($\theta$): Direction from array to seismic epicenter: $\theta = \operatorname{atan2}(p_x, p_y)$.
-* **Travel Delay**: $\tau_m = \mathbf{r}_m \cdot \mathbf{s} = x_m p_x + y_m p_y$.
+### **Multi-Label Classification vs. Continuous Regression in DoA**
+* **Continuous Regression**: The network outputs $D$ real numbers directly: $\hat{\theta} = [12.4^\circ, -45.1^\circ]$.
+* **Multi-Label Classification**: The angular domain $[-90^\circ, 90^\circ]$ is divided into a discrete grid of $R$ bins (e.g. 360 bins of $0.5^\circ$). The network outputs $R$ probabilities between 0 and 1. The labels are the **locations/bins** where sources are present (e.g. bin 45 and bin 120 are "1", all other bins are "0").
+* *The "However" drawback in [18]*: If you have multiple sources and want fine angular resolution, the grid must be very dense (thousands of classes), and resolving closely-spaced sources on a discrete grid becomes computationally heavy and limited by bin quantization.
 
----
-
-## 🧠 5. Deep Learning & DA-MUSIC Architecture Terms
-
-### **Surrogate (Pseudo) Covariance Matrix ($\tilde{\mathbf{R}}$)**
-* Instead of computing empirical $\frac{1}{T}\mathbf{X}\mathbf{X}^H$, a neural network (e.g., GRU or Transformer) maps measurements $\mathbf{X}$ to a learned matrix $\tilde{\mathbf{R}}$.
-* **Physical Constraint**: Must be Hermitian Positive Semi-Definite (PSD) ($\tilde{\mathbf{R}} = \tilde{\mathbf{R}}^H$, $\mathbf{z}^H \tilde{\mathbf{R}} \mathbf{z} \ge 0$).
-
-### **RMSPE (Root Mean Square Periodic Error)**
-* **Definition**: A metric accounting for periodic angular wrapping ($\bmod \pi$ or $\bmod 2\pi$) and permutation invariance across $D$ estimated sources:
-  $$\text{RMSPE}(\boldsymbol{\theta}, \hat{\boldsymbol{\theta}}) = \min_{P \in \mathcal{P}_D} \sqrt{\frac{1}{D} \sum_{d=1}^D (\bmod_\beta(\theta_d - (P\hat{\theta})_d))^2}$$
-
-### **Periodic Cramér-Rao Bound (PCRB)**
-* The theoretical lower bound on variance of any periodic unbiased estimator (developed by Prof. Tirza Routtenberg & Prof. Joseph Tabrikian). Acts as the theoretical gold standard on performance plots.
+### **Discrete MUSIC Spectrum Regression (Citations [25], [26])**
+* Instead of predicting angles directly, the CNN is trained to take the sample covariance matrix and output the **curve of the MUSIC pseudo-spectrum** $P(\theta)$ across discrete grid points.
+* *Why this inherits drawbacks*: If you train a network using classical MUSIC spectrum as its ground-truth target label, the network learns all of MUSIC's weaknesses (it fails whenever classical MUSIC fails, such as on coherent sources!).

@@ -52,9 +52,12 @@ A living, prioritized roadmap for Tomer & Ayala's 4th-Year EE Project.
   - [ ] Quantify the impact of true subband frequency steering vs. hardcoded $f=1$ Hz.
   - [ ] Measure EVD gradient norms $\left\|\nabla_R \mathcal{L}\right\|$ during training with and without eigenvalue separation guards.
 - [ ] **GERES Seismic Data Pipeline Investigation**
-  - [ ] Ingest and inspect raw GERES MAT files from the Soreq dataset.
+  - [ ] Talk with Malak to acquire raw Soreq / GERES event MAT files and IDC bulletin labels.
+  - [ ] Audit station coordinate metadata for misplaced / perturbed sensor locations.
+  - [ ] Ingest and inspect raw GERES recordings with our modular data loader.
   - [ ] Evaluate classical MUSIC and beamformer using direct horizontal apparent slowness $(p_x, p_y)$.
-  - [ ] Compare performance with and without hardcoded $-45^\circ$ elevation.
+  - [ ] Benchmark DA-MUSIC against spatially colored seismic noise fields using `SpatiallyColoredNoiseGenerator`.
+  - [ ] Study 2D array geometric layouts (Rings A, B, C, D) and subarray selections for optimal seismic beamforming.
 
 ---
 
