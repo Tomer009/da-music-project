@@ -38,9 +38,12 @@ env/
 *.swo
 
 # Large datasets & Model checkpoints
-data/raw/
+data/
+_archive/
 *.h5
 *.mat
+*.mseed
+*.tar.gz
 checkpoints/
 logs/
 runs/
