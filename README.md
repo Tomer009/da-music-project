@@ -1,51 +1,66 @@
-# DA-MUSIC: Deep-Augmented Direction-of-Arrival Estimation
+# DA-MUSIC on Real GERES Seismic Array Data
 
-A modern, modular research framework for hybrid Model-Based / Data-Driven (MB/DD) Direction of Arrival (DoA) estimation.
+A clean, modular, block-by-block research pipeline for **Deep Augmented MUSIC (DA-MUSIC)** and classical subspace Direction-of-Arrival (DOA) estimation on the **25-element GERES seismic array** (8,056 archive events → 8,053 converted events after `min_channels=16`).
 
-**Authors / Researchers:** Tomer Bachar & Ayala  
+**Authors:** Tomer Bachar & Ayala Levakov  
 **Academic Supervisor:** Prof. Tirza Routtenberg  
-**Institution:** School of Electrical and Computer Engineering, Ben-Gurion University of the Negev  
+**Institution:** School of Electrical and Computer Engineering, Ben-Gurion University of the Negev
 
 ---
 
-## 📌 Project Overview
-
-This repository houses our 4th-year Electrical Engineering capstone project focused on **Deep Augmented MUSIC (DA-MUSIC)**. The project bridges classical statistical array signal processing and modern deep learning across three primary phases:
-
-1. **Foundations & Baseline Reproduction**:
-   - Deep mathematical study of subspace methods (MUSIC, Beamforming, CSS).
-   - Replicating narrowband, broadband, and real-world seismic benchmarks from Merkofer et al. (IEEE TVT 2023).
-2. **Forensic Diagnostic & Audit**:
-   - Investigating performance bottlenecks, numerical gradient stability in EVD backpropagation, and seismic physical modeling assumptions.
-3. **Architectural & Algorithmic Innovation**:
-   - Modernizing the model architecture with Spatio-Temporal Attention / Transformers, Complex-Valued Neural Networks (CVNNs), and stable differentiable subspace learning.
+## Design Philosophy
+- **1 Block = 1 Single-Responsibility File:** Every stage has an explicit tensor contract, dedicated unit tests, and its own README for line-by-line review.
+- **Raw Storage vs. Runtime DSP:** Raw waveforms (`[-30 s, +30 s)` around `arrival.time`) are packed once into a canonical HDF5 file (`data_prep/`). Filtering, windowing, subarray selection, and normalization happen cleanly at runtime (`pipeline/preprocess.py`).
+- **Zero Data Leakage:** Models train strictly against geodesic ground-truth back-azimuth (`true_baz_rad` pointing **GERES → epicenter**). IDC expert-bulletin estimates (`idc_az_rad`, `idc_slow_skm`) live strictly in `meta` for benchmark comparison only.
+- **Frozen Origin-Grouped Splits:** Train (80%) / Val (10%) / Test (10%) splits are grouped by `origin_id` and stratified across 12 azimuth sectors.
+- **Default Benchmark Protocol:** `P + Pn` arrivals (excluding `N` noise triggers and `tx`), reported across **All / Clean (`beam_snr >= 4, coherence >= 0.5, ~clipped`) / Hard-LowSNR (`beam_snr < 4`)** buckets.
 
 ---
 
-## 🗂️ Project Structure
+## Repository Layout
 
-```
-da-music-project/
-├── legacy_reference/         # Original TVT23 reference implementation (for auditing & baseline checks)
-├── configs/                  # Experiment configuration files (YAML)
-├── src/                      # Modern, modular simulation & modeling framework
-│   ├── arrays/               # Sensor geometries (ULA, UCA, GERES seismic array)
-│   ├── signals/              # Synthetic signal & noise generators (narrowband, OFDM broadband)
-│   ├── models/               # Pluggable neural & classical components
-│   │   ├── covariance/       # Surrogate covariance estimators (Sample Cov, GRU, Attention)
-│   │   ├── subspace/         # Differentiable EVD & subspace projection
-│   │   ├── spectrum/         # Spatial pseudo-spectrum computation
-│   │   └── peak_finders/     # Classical & learned peak decoders
-│   ├── losses/               # Differentiable permutation-invariant RMSPE & subspace losses
-│   └── evaluation/           # Benchmark sweeps, metric calculation, and visualization
-├── tests/                    # Unit & regression tests for physical and neural components
-├── experiments/              # Executable experiment scripts
-├── notebooks/                # Exploratory analysis and visual reports
-└── docs/                     # Research notes, meeting logs, and mathematical derivations
+```text
+DA_MUSIC/
+├── data_prep/               # Pre-pipeline raw-to-HDF5 storage layer (see data_prep/README.md)
+│   ├── schema.py            # Canonical 3-tier HDF5 contract, stratified splits, validator
+│   ├── geres_to_h5.py       # Streaming GERES miniSEED + CSS3.0 CSV -> raw HDF5 converter
+│   └── geres_geometry.csv   # Authoritative 25-station FDSN IM ENU coordinates [km]
+├── pipeline/                # Plug-and-play DSP & ML blocks (see pipeline/README.md)
+│   ├── preprocess.py        # Block 1: detrend, taper, zero-phase bandpass, slice, norm + CLI
+│   ├── dataset.py           # Block 1: H5SeismicDataset (PyTorch/NumPy loader + bucket filters)
+│   ├── covariance/          # Upcoming: Welch cross-spectra, GRU, Spatio-Temporal Attention
+│   ├── subspace/            # Upcoming: stable Hermitian EVD
+│   ├── spectrum/            # Upcoming: 2D (az, slowness) Bartlett, Capon/MVDR, Broadband MUSIC
+│   └── peaks/               # Upcoming: classical argmax & learned MLP heads
+├── tests/                   # Per-block unit tests (run via pytest)
+├── docs/                    # Paper & audit notes
+├── legacy_reference/        # Original TVT23 reference code (read-only reference)
+└── _archive/                # Archived early synthetic codebase (also tagged v0-synthetic-archive)
 ```
 
 ---
 
-## 🔬 Key Reference Literature
-* Julian P. Merkofer, Guy Revach, Nir Shlezinger, Tirza Routtenberg, Ruud J. G. van Sloun, *"DA-MUSIC: Data-Driven DoA Estimation via Deep Augmented MUSIC Algorithm"*, IEEE Transactions on Vehicular Technology (TVT), 2023. ([arXiv:2109.10581](https://arxiv.org/abs/2109.10581))
-* Original reference repository: [`https://github.com/DA-MUSIC/TVT23`](https://github.com/DA-MUSIC/TVT23)
+## Quick Start (First Test & Visual Inspection)
+
+```bash
+# 1. Run the full unit test suite
+.venv/bin/pytest -v
+
+# 2. Convert raw GERES archive -> canonical raw HDF5 (~40 s, ~1.3 GB)
+#    (Use --max-events 200 --out data/geres/geres_pilot_200.h5 for a 1-second pilot)
+.venv/bin/python -m data_prep.geres_to_h5 --max-events 0 --out data/geres/geres_raw.h5
+
+# 3. Inspect dataset stats, verify Block 1 preprocessing, and generate a 3-panel diagnostic plot
+.venv/bin/python -m pipeline.preprocess --h5 data/geres/geres_raw.h5 --plot
+```
+
+Open `data/geres/preprocess_check.png` to inspect:
+1. Raw vs. zero-phase bandpass-filtered 60 s trace with `noise_win`, `signal_win`, and `P (t=0)` shaded.
+2. Preprocessed 25-station signal-window image showing coherent plane-wave moveout (and masked `GEC4` cleanly zeroed).
+3. Station availability across all selected `P + Pn` events.
+
+---
+
+## Key References
+- J. P. Merkofer, G. Revach, N. Shlezinger, T. Routtenberg, and R. J. G. van Sloun, *"DA-MUSIC: Data-Driven DoA Estimation via Deep Augmented MUSIC Algorithm,"* IEEE TVT, 2023. ([arXiv:2109.10581](https://arxiv.org/abs/2109.10581))
+- H.-P. Harjes, *"Design and siting of a new regional array in central Europe,"* BSSA, vol. 80, pp. 1801–1817, 1990. (GERES array design)
