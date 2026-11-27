@@ -12,18 +12,18 @@ Tier 1 - Core (required in every HDF5 file):
 
 Tier 2 - Standard Optional (used automatically when present):
     station_mask   (N, M)     bool     True where sensor m is valid for event i
-    station_names  (M,)       str      Canonical sensor names
+    station_names  (M,)       str      Unique canonical sensor names
     idc_az_rad     (N,)       float32  External benchmark azimuth (NEVER model input)
     idc_slow_skm   (N,)       float32  External benchmark slowness [s/km] (NEVER input)
     iphase         (N,)       str      Phase label (e.g., 'P', 'Pn', 'tx', 'N')
     beam_snr       (N,)       float32  Reference default-band beam SNR
-    coherence      (N,)       float32  Reference default-band wavefront coherence
+    coherence      (N,)       float32  Reference default-band wavefront coherence [0, 1]
     clipped        (N,)       bool     True if raw ADC samples hit rail clipping
     event_id       (N,)       int64    Unique event identifier (e.g., arid)
-    origin_id      (N,)       int64    Source origin identifier (e.g., orid)
+    origin_id      (N,)       int64    Source origin identifier (e.g., orid; <0 if unknown)
 
 Tier 3 - Dataset-Specific Extras:
-    /extra/<name>  (N,)       any      Extra metadata kept for analysis only
+    /extra/<name>  (N,)       any      Extra per-event metadata kept for analysis only
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ import h5py
 import numpy as np
 
 SCHEMA_VERSION = "1.0"
+TWO_PI = 2.0 * np.pi
 
 SPLIT_TRAIN = 0
 SPLIT_VAL = 1
@@ -56,6 +57,22 @@ STANDARD_OPTIONAL_DATASETS = (
 )
 
 
+def wrap_rad_float32(angles_rad: np.ndarray) -> np.ndarray:
+    """Wrap finite angles in radians strictly into [0, 2*pi) as float32.
+
+    Prevents values very close to 2*pi (e.g., 359.99999 deg) from rounding up
+    to 6.2831855 > 2*pi during the float64 -> float32 cast.
+    """
+    arr = np.asarray(angles_rad, dtype=np.float64)
+    out = np.full(arr.shape, np.nan, dtype=np.float32)
+    finite = np.isfinite(arr)
+    wrapped = np.mod(arr[finite], TWO_PI).astype(np.float32)
+    # Any float32 value whose exact float64 representation reaches 2*pi wraps to 0.0.
+    wrapped[wrapped.astype(np.float64) >= TWO_PI] = 0.0
+    out[finite] = wrapped
+    return out
+
+
 def assign_stratified_splits(
     true_baz_rad: np.ndarray,
     group_ids: np.ndarray | None = None,
@@ -65,29 +82,43 @@ def assign_stratified_splits(
     seed: int = 42,
 ) -> np.ndarray:
     """Assign deterministic train/val/test splits grouped by origin and
-    stratified across azimuth bins so every split has similar directional coverage.
+    stratified across azimuth bins so every split has balanced directional coverage.
+
+    Groups with negative ``group_id`` (unknown/missing origin) are treated as
+    independent single-event groups so unrelated orphan events are never merged.
     """
     n = len(true_baz_rad)
     if not (0.0 < train_frac < 1.0 and 0.0 <= val_frac < 1.0 and train_frac + val_frac < 1.0):
-        raise ValueError("train_frac and val_frac must be in (0, 1) and sum to < 1.")
+        raise ValueError("train_frac and val_frac must satisfy 0 < train_frac, 0 <= val_frac, sum < 1.")
 
     if group_ids is None:
-        group_ids = np.arange(n, dtype=np.int64)
+        eff_groups = np.arange(n, dtype=np.int64)
+    else:
+        eff_groups = np.asarray(group_ids, dtype=np.int64).copy()
+        if eff_groups.shape != (n,):
+            raise ValueError(f"group_ids length {eff_groups.shape} must match true_baz_rad ({n},).")
+        # Give each negative/missing origin ID a unique synthetic group key.
+        next_gid = int(max(eff_groups.max(initial=0), 0)) + 1
+        for idx in np.flatnonzero(eff_groups < 0):
+            eff_groups[idx] = next_gid
+            next_gid += 1
 
-    # Group event indices by group_id (e.g., orid) to guarantee zero origin leakage.
     group_to_indices: dict[int, list[int]] = {}
-    for idx, gid in enumerate(group_ids):
+    for idx, gid in enumerate(eff_groups):
         group_to_indices.setdefault(int(gid), []).append(idx)
 
-    # Assign each group to an azimuth bin (last bin reserved for NaN azimuths).
+    # Assign each group to an azimuth sector [0, n_bins); bin n_bins holds non-finite azimuths.
     bins: dict[int, list[int]] = {b: [] for b in range(n_bins + 1)}
+    baz_arr = np.asarray(true_baz_rad, dtype=np.float64)
     for gid, idxs in group_to_indices.items():
-        baz = float(true_baz_rad[idxs[0]])
-        if np.isnan(baz):
+        vals = baz_arr[idxs]
+        finite_vals = vals[np.isfinite(vals)]
+        if finite_vals.size == 0:
             bins[n_bins].append(gid)
         else:
-            b = int(np.floor((baz % (2.0 * np.pi)) / (2.0 * np.pi) * n_bins))
-            bins[min(b, n_bins - 1)].append(gid)
+            baz = float(finite_vals[0]) % TWO_PI
+            b = min(int(np.floor(baz / TWO_PI * n_bins)), n_bins - 1)
+            bins[b].append(gid)
 
     rng = np.random.default_rng(seed)
     splits = np.full(n, SPLIT_TRAIN, dtype=np.int8)
@@ -96,15 +127,16 @@ def assign_stratified_splits(
         gids = bins[b]
         if not gids:
             continue
-        order = rng.permutation(len(gids))
-        gids = [gids[i] for i in order]
+        gids = [gids[i] for i in rng.permutation(len(gids))]
         k = len(gids)
         n_train = int(round(k * train_frac))
-        n_val = int(round(k * val_frac))
-        # Ensure at least 1 test item when a bin has >= 3 groups.
-        if k >= 3 and n_train + n_val >= k:
-            n_train = max(1, k - 2)
-            n_val = 1
+        n_val = int(round(k * val_frac)) if val_frac > 0.0 else 0
+
+        # Ensure non-empty test (and val when requested) for bins with enough groups.
+        min_needed = 3 if val_frac > 0.0 else 2
+        if k >= min_needed and n_train + n_val >= k:
+            n_val = max(1, n_val) if val_frac > 0.0 else 0
+            n_train = max(1, k - n_val - 1)
 
         for gid in gids[:n_train]:
             splits[group_to_indices[gid]] = SPLIT_TRAIN
@@ -116,10 +148,11 @@ def assign_stratified_splits(
     return splits
 
 
-def validate_h5(path: str | Path) -> dict[str, Any]:
-    """Validate that an HDF5 file conforms to the canonical 3-tier schema.
+def validate_h5(path: str | Path, check_chunk_size: int = 256) -> dict[str, Any]:
+    """Validate that an HDF5 file strictly conforms to the canonical 3-tier schema.
 
-    Raises ValueError on any contract violation and returns a summary dict.
+    Checks attributes, shapes, dtypes, value ranges, and chunk-wise waveform finiteness.
+    Raises ValueError on any contract violation and returns a concise summary dict.
     """
     path = Path(path)
     if not path.is_file():
@@ -129,7 +162,6 @@ def validate_h5(path: str | Path) -> dict[str, Any]:
         for attr in REQUIRED_ATTRS:
             if attr not in f.attrs:
                 raise ValueError(f"Missing required root attribute: '{attr}'")
-
         for ds in CORE_DATASETS:
             if ds not in f:
                 raise ValueError(f"Missing required core dataset: '{ds}'")
@@ -137,45 +169,88 @@ def validate_h5(path: str | Path) -> dict[str, Any]:
         wf = f["waveforms"]
         if wf.ndim != 3:
             raise ValueError(f"'waveforms' must be 3D (N, M, T), got {wf.shape}")
+        if not np.issubdtype(wf.dtype, np.floating):
+            raise ValueError(f"'waveforms' must be floating-point, got {wf.dtype}")
         n, m, t = wf.shape
+        if n <= 0 or m <= 0 or t <= 0:
+            raise ValueError(f"'waveforms' dimensions must be positive, got {wf.shape}")
 
         fs = float(f.attrs["fs"])
         p_idx = int(f.attrs["p_sample_idx"])
-        if fs <= 0:
-            raise ValueError(f"Attribute 'fs' must be > 0, got {fs}")
+        if not (np.isfinite(fs) and fs > 0.0):
+            raise ValueError(f"Attribute 'fs' must be finite and > 0, got {fs}")
         if not (0 <= p_idx < t):
             raise ValueError(f"'p_sample_idx'={p_idx} out of range [0, {t})")
 
-        geom = f["geom_enu_km"][:]
-        if geom.shape != (m, 3):
-            raise ValueError(f"'geom_enu_km' must have shape ({m}, 3), got {geom.shape}")
-        if not np.all(np.isfinite(geom)):
-            raise ValueError("'geom_enu_km' contains non-finite values")
+        # Chunk-wise waveform finiteness check (constant RAM even for multi-GB files).
+        for i0 in range(0, n, check_chunk_size):
+            chunk = wf[i0 : i0 + check_chunk_size]
+            if not np.all(np.isfinite(chunk)):
+                raise ValueError(f"'waveforms' contains non-finite values in slice [{i0}:{i0 + len(chunk)}]")
 
-        if f["true_baz_rad"].shape != (n,):
-            raise ValueError(f"'true_baz_rad' must have shape ({n},), got {f['true_baz_rad'].shape}")
+        geom_ds = f["geom_enu_km"]
+        if not np.issubdtype(geom_ds.dtype, np.floating):
+            raise ValueError(f"'geom_enu_km' must be floating-point, got {geom_ds.dtype}")
+        geom = geom_ds[:]
+        if geom.shape != (m, 3) or not np.all(np.isfinite(geom)):
+            raise ValueError(f"'geom_enu_km' must be finite with shape ({m}, 3), got {geom.shape}")
 
-        split = f["split"][:]
-        if split.shape != (n,):
-            raise ValueError(f"'split' must have shape ({n},), got {split.shape}")
+        baz_ds = f["true_baz_rad"]
+        if not np.issubdtype(baz_ds.dtype, np.floating) or baz_ds.shape != (n,):
+            raise ValueError(f"'true_baz_rad' must be float ({n},), got {baz_ds.dtype} {baz_ds.shape}")
+        baz = baz_ds[:].astype(np.float64)
+        fin_baz = baz[np.isfinite(baz)]
+        if fin_baz.size > 0 and (np.any(fin_baz < 0.0) or np.any(fin_baz >= TWO_PI)):
+            raise ValueError("'true_baz_rad' finite values must lie strictly in [0, 2*pi)")
+
+        split_ds = f["split"]
+        if not np.issubdtype(split_ds.dtype, np.integer) or split_ds.shape != (n,):
+            raise ValueError(f"'split' must be integer ({n},), got {split_ds.dtype} {split_ds.shape}")
+        split = split_ds[:]
         bad_splits = set(np.unique(split).tolist()) - {SPLIT_TRAIN, SPLIT_VAL, SPLIT_TEST}
         if bad_splits:
             raise ValueError(f"'split' contains invalid labels: {bad_splits}")
 
-        optional_present = []
+        optional_present: list[str] = []
         for name in STANDARD_OPTIONAL_DATASETS:
             if name not in f:
                 continue
             optional_present.append(name)
-            shape = f[name].shape
-            if name == "station_mask" and shape != (n, m):
-                raise ValueError(f"'station_mask' must have shape ({n}, {m}), got {shape}")
-            elif name == "station_names" and shape != (m,):
-                raise ValueError(f"'station_names' must have shape ({m},), got {shape}")
-            elif name not in ("station_mask", "station_names") and shape != (n,):
-                raise ValueError(f"'{name}' must have shape ({n},), got {shape}")
+            ds = f[name]
+            if name == "station_mask":
+                if ds.shape != (n, m) or ds.dtype != np.bool_:
+                    raise ValueError(f"'station_mask' must be bool ({n}, {m}), got {ds.dtype} {ds.shape}")
+                if not np.all(np.any(ds[:], axis=1)):
+                    raise ValueError("'station_mask' has at least one event with zero valid stations")
+            elif name == "station_names":
+                if ds.shape != (m,):
+                    raise ValueError(f"'station_names' must have shape ({m},), got {ds.shape}")
+                if h5py.check_string_dtype(ds.dtype) is None:
+                    raise ValueError(f"'station_names' must have string dtype, got {ds.dtype}")
+                names = ds.asstr()[:].tolist()
+                if len(set(names)) != m:
+                    raise ValueError("'station_names' contains duplicate entries")
+            elif name == "clipped":
+                if ds.shape != (n,) or ds.dtype != np.bool_:
+                    raise ValueError(f"'clipped' must be bool ({n},), got {ds.dtype} {ds.shape}")
+            elif name == "coherence":
+                if ds.shape != (n,):
+                    raise ValueError(f"'coherence' must have shape ({n},), got {ds.shape}")
+                coh = ds[:]
+                fin_coh = coh[np.isfinite(coh)]
+                if fin_coh.size > 0 and (np.any(fin_coh < -1e-5) or np.any(fin_coh > 1.0 + 1e-5)):
+                    raise ValueError("'coherence' finite values must lie in [0, 1]")
+            elif ds.shape != (n,):
+                raise ValueError(f"'{name}' must have shape ({n},), got {ds.shape}")
 
-        extras_present = sorted(f["extra"].keys()) if "extra" in f else []
+        extras_present: list[str] = []
+        if "extra" in f:
+            if not isinstance(f["extra"], h5py.Group):
+                raise ValueError("'extra' must be an HDF5 group")
+            for key in sorted(f["extra"].keys()):
+                if f["extra"][key].shape != (n,):
+                    raise ValueError(f"'extra/{key}' must have shape ({n},), got {f['extra'][key].shape}")
+                extras_present.append(key)
 
         return {
             "path": str(path),
