@@ -32,6 +32,7 @@ from typing import Any
 
 import h5py
 import numpy as np
+from numpy.typing import ArrayLike
 
 SCHEMA_VERSION = "1.0"
 TWO_PI = 2.0 * np.pi
@@ -57,7 +58,30 @@ STANDARD_OPTIONAL_DATASETS = (
 )
 
 
-def wrap_rad_float32(angles_rad: np.ndarray) -> np.ndarray:
+def h5_dataset(group: h5py.Group, name: str) -> h5py.Dataset:
+    """Return a named HDF5 dataset with both runtime and static type narrowing."""
+    obj = group[name]
+    if not isinstance(obj, h5py.Dataset):
+        raise TypeError(f"Expected HDF5 Dataset at '{name}', got {type(obj).__name__}")
+    return obj
+
+
+def h5_attr_float(group: h5py.Group, name: str) -> float:
+    """Read a scalar numeric HDF5 attribute as a Python float."""
+    return float(np.asarray(group.attrs[name]).item())
+
+
+def h5_attr_int(group: h5py.Group, name: str) -> int:
+    """Read a scalar integer HDF5 attribute as a Python int."""
+    return int(np.asarray(group.attrs[name]).item())
+
+
+def h5_str_list(ds: h5py.Dataset) -> list[str]:
+    """Read a 1D string HDF5 dataset into a plain list of Python strings."""
+    return [str(s) for s in np.asarray(ds.asstr()[:]).tolist()]
+
+
+def wrap_rad_float32(angles_rad: ArrayLike) -> np.ndarray:
     """Wrap finite angles in radians strictly into [0, 2*pi) as float32.
 
     Prevents values very close to 2*pi (e.g., 359.99999 deg) from rounding up
@@ -129,8 +153,8 @@ def assign_stratified_splits(
             continue
         gids = [gids[i] for i in rng.permutation(len(gids))]
         k = len(gids)
-        n_train = int(round(k * train_frac))
-        n_val = int(round(k * val_frac)) if val_frac > 0.0 else 0
+        n_train = round(k * train_frac)
+        n_val = round(k * val_frac) if val_frac > 0.0 else 0
 
         # Ensure non-empty test (and val when requested) for bins with enough groups.
         min_needed = 3 if val_frac > 0.0 else 2
@@ -162,11 +186,11 @@ def validate_h5(path: str | Path, check_chunk_size: int = 256) -> dict[str, Any]
         for attr in REQUIRED_ATTRS:
             if attr not in f.attrs:
                 raise ValueError(f"Missing required root attribute: '{attr}'")
-        for ds in CORE_DATASETS:
-            if ds not in f:
-                raise ValueError(f"Missing required core dataset: '{ds}'")
+        for ds_name in CORE_DATASETS:
+            if ds_name not in f:
+                raise ValueError(f"Missing required core dataset: '{ds_name}'")
 
-        wf = f["waveforms"]
+        wf = h5_dataset(f, "waveforms")
         if wf.ndim != 3:
             raise ValueError(f"'waveforms' must be 3D (N, M, T), got {wf.shape}")
         if not np.issubdtype(wf.dtype, np.floating):
@@ -175,8 +199,8 @@ def validate_h5(path: str | Path, check_chunk_size: int = 256) -> dict[str, Any]
         if n <= 0 or m <= 0 or t <= 0:
             raise ValueError(f"'waveforms' dimensions must be positive, got {wf.shape}")
 
-        fs = float(f.attrs["fs"])
-        p_idx = int(f.attrs["p_sample_idx"])
+        fs = h5_attr_float(f, "fs")
+        p_idx = h5_attr_int(f, "p_sample_idx")
         if not (np.isfinite(fs) and fs > 0.0):
             raise ValueError(f"Attribute 'fs' must be finite and > 0, got {fs}")
         if not (0 <= p_idx < t):
@@ -184,29 +208,29 @@ def validate_h5(path: str | Path, check_chunk_size: int = 256) -> dict[str, Any]
 
         # Chunk-wise waveform finiteness check (constant RAM even for multi-GB files).
         for i0 in range(0, n, check_chunk_size):
-            chunk = wf[i0 : i0 + check_chunk_size]
+            chunk = np.asarray(wf[i0 : i0 + check_chunk_size])
             if not np.all(np.isfinite(chunk)):
                 raise ValueError(f"'waveforms' contains non-finite values in slice [{i0}:{i0 + len(chunk)}]")
 
-        geom_ds = f["geom_enu_km"]
+        geom_ds = h5_dataset(f, "geom_enu_km")
         if not np.issubdtype(geom_ds.dtype, np.floating):
             raise ValueError(f"'geom_enu_km' must be floating-point, got {geom_ds.dtype}")
-        geom = geom_ds[:]
+        geom = np.asarray(geom_ds[:])
         if geom.shape != (m, 3) or not np.all(np.isfinite(geom)):
             raise ValueError(f"'geom_enu_km' must be finite with shape ({m}, 3), got {geom.shape}")
 
-        baz_ds = f["true_baz_rad"]
+        baz_ds = h5_dataset(f, "true_baz_rad")
         if not np.issubdtype(baz_ds.dtype, np.floating) or baz_ds.shape != (n,):
             raise ValueError(f"'true_baz_rad' must be float ({n},), got {baz_ds.dtype} {baz_ds.shape}")
-        baz = baz_ds[:].astype(np.float64)
+        baz = np.asarray(baz_ds[:], dtype=np.float64)
         fin_baz = baz[np.isfinite(baz)]
         if fin_baz.size > 0 and (np.any(fin_baz < 0.0) or np.any(fin_baz >= TWO_PI)):
             raise ValueError("'true_baz_rad' finite values must lie strictly in [0, 2*pi)")
 
-        split_ds = f["split"]
+        split_ds = h5_dataset(f, "split")
         if not np.issubdtype(split_ds.dtype, np.integer) or split_ds.shape != (n,):
             raise ValueError(f"'split' must be integer ({n},), got {split_ds.dtype} {split_ds.shape}")
-        split = split_ds[:]
+        split = np.asarray(split_ds[:])
         bad_splits = set(np.unique(split).tolist()) - {SPLIT_TRAIN, SPLIT_VAL, SPLIT_TEST}
         if bad_splits:
             raise ValueError(f"'split' contains invalid labels: {bad_splits}")
@@ -216,18 +240,18 @@ def validate_h5(path: str | Path, check_chunk_size: int = 256) -> dict[str, Any]
             if name not in f:
                 continue
             optional_present.append(name)
-            ds = f[name]
+            ds = h5_dataset(f, name)
             if name == "station_mask":
                 if ds.shape != (n, m) or ds.dtype != np.bool_:
                     raise ValueError(f"'station_mask' must be bool ({n}, {m}), got {ds.dtype} {ds.shape}")
-                if not np.all(np.any(ds[:], axis=1)):
+                if not np.all(np.any(np.asarray(ds[:]), axis=1)):
                     raise ValueError("'station_mask' has at least one event with zero valid stations")
             elif name == "station_names":
                 if ds.shape != (m,):
                     raise ValueError(f"'station_names' must have shape ({m},), got {ds.shape}")
                 if h5py.check_string_dtype(ds.dtype) is None:
                     raise ValueError(f"'station_names' must have string dtype, got {ds.dtype}")
-                names = ds.asstr()[:].tolist()
+                names = h5_str_list(ds)
                 if len(set(names)) != m:
                     raise ValueError("'station_names' contains duplicate entries")
             elif name == "clipped":
@@ -236,7 +260,7 @@ def validate_h5(path: str | Path, check_chunk_size: int = 256) -> dict[str, Any]
             elif name == "coherence":
                 if ds.shape != (n,):
                     raise ValueError(f"'coherence' must have shape ({n},), got {ds.shape}")
-                coh = ds[:]
+                coh = np.asarray(ds[:], dtype=np.float64)
                 fin_coh = coh[np.isfinite(coh)]
                 if fin_coh.size > 0 and (np.any(fin_coh < -1e-5) or np.any(fin_coh > 1.0 + 1e-5)):
                     raise ValueError("'coherence' finite values must lie in [0, 1]")
@@ -245,11 +269,13 @@ def validate_h5(path: str | Path, check_chunk_size: int = 256) -> dict[str, Any]
 
         extras_present: list[str] = []
         if "extra" in f:
-            if not isinstance(f["extra"], h5py.Group):
+            extra_grp = f["extra"]
+            if not isinstance(extra_grp, h5py.Group):
                 raise ValueError("'extra' must be an HDF5 group")
-            for key in sorted(f["extra"].keys()):
-                if f["extra"][key].shape != (n,):
-                    raise ValueError(f"'extra/{key}' must have shape ({n},), got {f['extra'][key].shape}")
+            for key in sorted(extra_grp.keys()):
+                extra_ds = h5_dataset(extra_grp, key)
+                if extra_ds.shape != (n,):
+                    raise ValueError(f"'extra/{key}' must have shape ({n},), got {extra_ds.shape}")
                 extras_present.append(key)
 
         return {

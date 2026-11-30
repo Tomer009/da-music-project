@@ -11,8 +11,9 @@
 
 | File | Role |
 |---|---|
-| [schema.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/data_prep/schema.py) | Defines the canonical 3-tier HDF5 contract, origin-grouped azimuth-stratified splitting (`assign_stratified_splits`), `float32` angle wrapping, and strict schema validation (`validate_h5`). |
-| [geres_to_h5.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/data_prep/geres_to_h5.py) | Streams `GERES2025data.tar.gz` (or an `.mseed` folder) + CSS3.0 `arrival/assoc/origin.csv` into `geres_raw.h5` with constant ~20 MB RAM and `(1, M, T)` LZF chunking for fast PyTorch random reads. |
+| [schema.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/data_prep/schema.py) | Defines the canonical 3-tier HDF5 contract, origin-grouped azimuth-stratified splitting (`assign_stratified_splits`), typed HDF5 accessors, and strict validation (`validate_h5`). |
+| [geres_to_h5.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/data_prep/geres_to_h5.py) | **Stage 1 (Pure Raw Conversion):** Streams `GERES2025data.tar.gz` + CSS3.0 CSVs into `geres_raw.h5` (~20 s, ~20 MB RAM, `(1, M, T)` LZF chunks). Zero SciPy/DSP — run once ever. |
+| [compute_qc.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/data_prep/compute_qc.py) | **Stage 2 (Reusable QC Enricher):** Opens any canonical `.h5` in `"r+"` mode and writes `beam_snr`, `coherence`, and `extra/single_snr` with configurable `--fmin`, `--fmax`, `--max-lag`, and windows (~5 s, never touches `.tar.gz`). |
 | [geres_geometry.csv](file:///Users/tomerbachar/Desktop/DA_MUSIC/data_prep/geres_geometry.csv) | Authoritative 25-element GERES survey coordinates (`East, North, Up` in km, FDSN `IM` network, 3.92 km aperture). |
 
 ---
@@ -34,7 +35,7 @@ Every downstream block in `pipeline/` reads **only** this contract, so future ar
 ### Tier 2 — Standard Optional (Used Automatically When Present)
 | Dataset | Shape | Dtype | Description |
 |---|---|---|---|
-| `station_mask` | `(N, M)` | `bool` | `True` where sensor `m` had an intact gapless trace over `[-30, +30)` s (across all 8,053 GERES2025 events, `GEC4` is active `88.6%` / absent `11.4%`; in the first 200-event pilot it is absent `92.5%`). |
+| `station_mask` | `(N, M)` | `bool` | `True` where sensor `m` had an intact gapless trace over `[-30, +30)` s (across all 8,056 GERES2025 events, `GEC4` is active `88.6%` / absent `11.4%`; in the first 200-event pilot it is absent `92.5%`). |
 | `station_names` | `(M,)` | `utf-8` | Canonical station names (`GEA0..GEA3`, `GEB1..GEB5`, `GEC1..GEC7` with `GEC2B`, `GED1..GED9`). |
 | `idc_az_rad` | `(N,)` | `float32` | IDC expert-bulletin azimuth `[0, 2π)` rad. **Benchmark comparison ONLY — NEVER neural model input.** |
 | `idc_slow_skm` | `(N,)` | `float32` | IDC slowness converted from `s/deg` to `s/km` (`÷ 111.195`). **Benchmark comparison ONLY — NEVER neural model input.** |
@@ -64,9 +65,10 @@ Dataset-specific analysis columns (`dist_deg`, `ev_depth_km`, `ev_mb`, `single_s
 # 1. Run data_prep unit tests
 .venv/bin/pytest tests/test_data_prep.py -v
 
-# 2. Fast 200-event pilot (~1 s, ~32 MB)
-.venv/bin/python -m data_prep.geres_to_h5 --max-events 200 --out data/geres/geres_pilot_200.h5
-
-# 3. Full conversion: 8,056 raw archive events -> 8,053 stored events (~35 s, ~1.29 GB; 3 skipped with <16 channels)
+# 2. Stage 1 — Pure lossless conversion: all 8,056 GERES events (~20 s, ~1.29 GB; run once ever)
+#    (Use --max-events 200 --out data/geres/geres_pilot_200.h5 for a 1-second pilot)
 .venv/bin/python -m data_prep.geres_to_h5 --max-events 0 --out data/geres/geres_raw.h5
+
+# 3. Stage 2 — Attach (or recompute) reference QC tags directly on the H5 (~10 s, never touches .tar.gz)
+.venv/bin/python -m data_prep.compute_qc --h5 data/geres/geres_raw.h5
 ```

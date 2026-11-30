@@ -1,21 +1,23 @@
 """Unit tests for data_prep.schema and data_prep.geres_to_h5."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import h5py
 import numpy as np
 import pandas as pd
 import pytest
 from obspy import Stream, Trace, UTCDateTime
 
+from data_prep.compute_qc import _compute_event_qc, compute_qc_for_h5
 from data_prep.geres_to_h5 import (
     ARRAY_REF_LAT,
     ARRAY_REF_LON,
     CLIP_INT32_THRESH,
-    compute_reference_qc,
+    _extract_raw_window,
+    _load_catalog,
+    _load_geometry,
     convert_geres_to_h5,
-    extract_raw_window,
-    load_catalog,
-    load_geometry,
 )
 from data_prep.schema import (
     SPLIT_TEST,
@@ -23,12 +25,13 @@ from data_prep.schema import (
     SPLIT_VAL,
     TWO_PI,
     assign_stratified_splits,
+    h5_dataset,
     validate_h5,
     wrap_rad_float32,
 )
 
 
-def _write_minimal_h5(path, n=12, m=4, t=100):
+def _write_minimal_h5(path: Path, n: int = 12, m: int = 4, t: int = 100) -> None:
     with h5py.File(path, "w") as f:
         f.attrs["fs"] = 40.0
         f.attrs["p_sample_idx"] = 50
@@ -47,7 +50,7 @@ def test_wrap_rad_float32_never_reaches_two_pi():
     assert np.all((fin >= 0.0) & (fin < TWO_PI))
 
 
-def test_validate_h5_passes_minimal_core(tmp_path):
+def test_validate_h5_passes_minimal_core(tmp_path: Path) -> None:
     p = tmp_path / "minimal.h5"
     _write_minimal_h5(p)
     info = validate_h5(p)
@@ -64,7 +67,7 @@ def test_validate_h5_passes_minimal_core(tmp_path):
         "bad_extra", "all_false_mask", "dup_names", "coh_oob", "p_idx_oob", "non_str_names",
     ],
 )
-def test_validate_h5_rejects_contract_violations(tmp_path, bad_case):
+def test_validate_h5_rejects_contract_violations(tmp_path: Path, bad_case: str) -> None:
     p = tmp_path / f"{bad_case}.h5"
     _write_minimal_h5(p, n=10, m=4, t=100)
     with h5py.File(p, "a") as f:
@@ -73,9 +76,9 @@ def test_validate_h5_rejects_contract_violations(tmp_path, bad_case):
         elif bad_case == "nan_fs":
             f.attrs["fs"] = float("nan")
         elif bad_case == "nan_wf":
-            f["waveforms"][3, 1, 5] = np.nan
+            h5_dataset(f, "waveforms")[3, 1, 5] = np.nan
         elif bad_case == "baz_oob":
-            f["true_baz_rad"][0] = np.float32(6.5)
+            h5_dataset(f, "true_baz_rad")[0] = np.float32(6.5)
         elif bad_case == "int_mask":
             f.create_dataset("station_mask", data=np.ones((10, 4), dtype=np.int8))
         elif bad_case == "bad_extra":
@@ -117,14 +120,14 @@ def test_assign_stratified_splits_zero_leakage_and_edge_cases():
 
 
 def test_load_geometry_has_25_geres_stations():
-    names, enu = load_geometry()
+    names, enu = _load_geometry()
     assert len(names) == 25
     assert enu.shape == (25, 3)
     assert "GEA0" in names and "GEC2B" in names and "GEC4" in names
     assert np.all(np.isfinite(enu))
 
 
-def test_load_catalog_cardinal_azimuths_and_slowness(tmp_path):
+def test_load_catalog_cardinal_azimuths_and_slowness(tmp_path: Path) -> None:
     arr = pd.DataFrame(
         {
             "arid": [1, 2, 3, 4],
@@ -148,8 +151,8 @@ def test_load_catalog_cardinal_azimuths_and_slowness(tmp_path):
     for name, df in [("arr.csv", arr), ("assoc.csv", assoc), ("org.csv", org)]:
         df.to_csv(tmp_path / name, index=False)
 
-    cat = load_catalog(tmp_path / "arr.csv", tmp_path / "assoc.csv", tmp_path / "org.csv")
-    assert np.allclose(cat["idc_slow_skm"].values, 0.1, atol=1e-5)
+    cat = _load_catalog(tmp_path / "arr.csv", tmp_path / "assoc.csv", tmp_path / "org.csv")
+    assert np.allclose(cat["idc_slow_skm"].to_numpy(dtype=np.float64), 0.1, atol=1e-5)
     # Cardinal back-azimuths: N ~ 0, E ~ pi/2, S ~ pi, W ~ 3*pi/2
     assert cat.loc[1, "true_baz_rad"] < 0.05 or cat.loc[1, "true_baz_rad"] > TWO_PI - 0.05
     assert abs(cat.loc[2, "true_baz_rad"] - np.pi / 2) < 0.08
@@ -185,7 +188,7 @@ def test_extract_raw_window_alignment_mask_clipping_and_late_gap():
             tr_s4_b,
         ]
     )
-    wf, mask, clipped, p_off = extract_raw_window(
+    wf, mask, clipped, p_off = _extract_raw_window(
         st, p_time, station_names=["S0", "S1", "S2", "S3", "S4"], fs=fs, pre_sec=30.0, post_sec=30.0
     )
 
@@ -212,23 +215,23 @@ def test_compute_reference_qc_no_mutation_and_signal_vs_noise():
 
     raw_snapshot = raw.copy()
     mask = np.ones(8, dtype=bool)
-    single_snr, beam_snr, coh = compute_reference_qc(raw, mask, fs=fs, p_sample_idx=p_idx)
+    single_snr, beam_snr, coh = _compute_event_qc(raw, mask, fs=fs, p_sample_idx=p_idx)
 
     np.testing.assert_array_equal(raw, raw_snapshot)
     assert single_snr > 5.0 and beam_snr > 10.0 and coh > 0.80
 
     # Pure noise should yield low SNR and low coherence
     pure_noise = rng.normal(0.0, 1.0, size=(8, t_len)).astype(np.float32)
-    _, n_beam_snr, n_coh = compute_reference_qc(pure_noise, mask, fs=fs, p_sample_idx=p_idx)
+    _, n_beam_snr, n_coh = _compute_event_qc(pure_noise, mask, fs=fs, p_sample_idx=p_idx)
     assert n_beam_snr < 2.5 and n_coh < 0.45
 
     # < 2 valid stations returns NaNs cleanly
-    s, b, c = compute_reference_qc(raw, np.array([True] + [False] * 7), fs=fs, p_sample_idx=p_idx)
+    s, b, c = _compute_event_qc(raw, np.array([True] + [False] * 7), fs=fs, p_sample_idx=p_idx)
     assert np.isnan(s) and np.isnan(b) and np.isnan(c)
 
 
-def test_convert_geres_to_h5_end_to_end_roundtrip(tmp_path):
-    """End-to-end mini conversion from synthetic .mseed files + CSVs to validated HDF5."""
+def test_convert_geres_to_h5_and_compute_qc_end_to_end(tmp_path: Path) -> None:
+    """End-to-end 2-stage test: pure raw conversion -> standalone QC enrichment."""
     fs = 40.0
     t0 = UTCDateTime(1700000000.0)
     npts = 4800  # 120 s; P at +60 s
@@ -264,6 +267,7 @@ def test_convert_geres_to_h5_end_to_end_roundtrip(tmp_path):
         pd.DataFrame(rows).to_csv(tmp_path / name, index=False)
 
     out_h5 = tmp_path / "mini.h5"
+    # Stage 1: pure raw conversion (no QC columns yet, still schema-valid!)
     summary = convert_geres_to_h5(
         source_path=mseed_dir,
         arrival_csv=tmp_path / "arr.csv",
@@ -271,10 +275,18 @@ def test_convert_geres_to_h5_end_to_end_roundtrip(tmp_path):
         origin_csv=tmp_path / "org.csv",
         geom_csv=geom_path,
         out_path=out_h5,
-        min_channels=4,
         write_batch_size=2,
     )
     assert summary["n_events"] == 6
     assert summary["n_stations"] == 4
     assert summary["n_samples"] == 2400
-    assert summary["skipped"] == {"missing_meta": 0, "too_few_channels": 0}
+    assert summary["skipped"] == {"missing_meta": 0, "no_valid_stations": 0}
+    assert "beam_snr" not in summary["optional_present"]
+
+    # Stage 2: standalone QC enrichment updates the H5 in-place cleanly (and is idempotent)
+    qc_summary = compute_qc_for_h5(out_h5, batch_size=2)
+    assert "beam_snr" in qc_summary["optional_present"]
+    assert "coherence" in qc_summary["optional_present"]
+    assert "single_snr" in qc_summary["extras_present"]
+    qc_summary2 = compute_qc_for_h5(out_h5, fmin=0.8, fmax=3.0, batch_size=2)
+    assert qc_summary2["n_events"] == 6

@@ -1,0 +1,35 @@
+{
+  "pythonVersion": "3.14",
+  "venvPath": ".",
+  "venv": ".venv",
+  "extraPaths": ["."],
+  "include": [
+    "data_prep",
+    "pipeline",
+    "tests"
+  ],
+  "exclude": [
+    "_archive",
+    "legacy_reference",
+    "data",
+    ".venv",
+    "**/__pycache__",
+    "**/.*"
+  ],
+  "typeCheckingMode": "recommended",
+  "reportMissingParameterType": "error",
+  "reportUnannotatedClassAttribute": "none",
+  "reportAny": "none",
+  "reportExplicitAny": "none",
+  "reportImplicitStringConcatenation": "none",
+  "reportUnusedCallResult": "none",
+  "reportUnusedParameter": "none",
+  "reportUnknownMemberType": "none",
+  "reportUnknownArgumentType": "none",
+  "reportUnknownVariableType": "none",
+  "reportImportCycles": "none",
+  "reportPrivateUsage": "none",
+  "reportImplicitOverride": "none",
+  "reportPrivateLocalImportUsage": "none",
+  "reportMissingTypeStubs": "none"
+}
