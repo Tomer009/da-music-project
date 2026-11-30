@@ -1,6 +1,6 @@
 # DA-MUSIC on Real GERES Seismic Array Data
 
-A clean, modular, block-by-block research pipeline for **Deep Augmented MUSIC (DA-MUSIC)** and classical subspace Direction-of-Arrival (DOA) estimation on the **25-element GERES seismic array** (8,056 archive events → 8,053 converted events after `min_channels=16`).
+A clean, modular, block-by-block research pipeline for **Deep Augmented MUSIC (DA-MUSIC)** and classical subspace Direction-of-Arrival (DOA) estimation on the **25-element GERES seismic array** (all **8,056** recorded events stored losslessly in raw HDF5).
 
 **Authors:** Tomer Bachar & Ayala Levakov  
 **Academic Supervisor:** Prof. Tirza Routtenberg  
@@ -23,11 +23,13 @@ A clean, modular, block-by-block research pipeline for **Deep Augmented MUSIC (D
 DA_MUSIC/
 ├── data_prep/               # Pre-pipeline raw-to-HDF5 storage layer (see data_prep/README.md)
 │   ├── schema.py            # Canonical 3-tier HDF5 contract, stratified splits, validator
-│   ├── geres_to_h5.py       # Streaming GERES miniSEED + CSS3.0 CSV -> raw HDF5 converter
+│   ├── geres_to_h5.py       # Stage 1: pure lossless GERES miniSEED + CSV -> raw HDF5 converter
+│   ├── compute_qc.py        # Stage 2: reusable QC tagger (beam_snr, coherence) on any raw HDF5
 │   └── geres_geometry.csv   # Authoritative 25-station FDSN IM ENU coordinates [km]
 ├── pipeline/                # Plug-and-play DSP & ML blocks (see pipeline/README.md)
-│   ├── preprocess.py        # Block 1: detrend, taper, zero-phase bandpass, slice, norm + CLI
+│   ├── preprocess.py        # Block 1: pure DSP (detrend, taper, zero-phase bandpass, slice, norm)
 │   ├── dataset.py           # Block 1: H5SeismicDataset (PyTorch/NumPy loader + bucket filters)
+│   ├── inspect_preprocess.py# Block 1: diagnostic CLI & 3-panel visual sanity-check plotter
 │   ├── covariance/          # Upcoming: Welch cross-spectra, GRU, Spatio-Temporal Attention
 │   ├── subspace/            # Upcoming: stable Hermitian EVD
 │   ├── spectrum/            # Upcoming: 2D (az, slowness) Bartlett, Capon/MVDR, Broadband MUSIC
@@ -46,12 +48,14 @@ DA_MUSIC/
 # 1. Run the full unit test suite
 .venv/bin/pytest -v
 
-# 2. Convert raw GERES archive -> canonical raw HDF5 (~40 s, ~1.3 GB)
-#    (Use --max-events 200 --out data/geres/geres_pilot_200.h5 for a 1-second pilot)
+# 2. Stage 1: Pure raw conversion -> canonical raw HDF5 (~20 s, ~1.29 GB; run once ever)
 .venv/bin/python -m data_prep.geres_to_h5 --max-events 0 --out data/geres/geres_raw.h5
 
-# 3. Inspect dataset stats, verify Block 1 preprocessing, and generate a 3-panel diagnostic plot
-.venv/bin/python -m pipeline.preprocess --h5 data/geres/geres_raw.h5 --plot
+# 3. Stage 2: Compute reference QC tags on the HDF5 (~10 s; re-run anytime with new --fmin/--fmax)
+.venv/bin/python -m data_prep.compute_qc --h5 data/geres/geres_raw.h5
+
+# 4. Inspect dataset stats, verify Block 1 preprocessing, and generate a 3-panel diagnostic plot
+.venv/bin/python -m pipeline.inspect_preprocess --h5 data/geres/geres_raw.h5 --plot
 ```
 
 Open `data/geres/preprocess_check.png` to inspect:

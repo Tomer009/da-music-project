@@ -1,8 +1,8 @@
-"""Block 1 — Signal preprocessing, window slicing, station masking, and normalization.
+"""Block 1 — Pure signal preprocessing, window slicing, station masking, and normalization.
 
-Pure, vectorized NumPy/SciPy operations that transform raw ``[-30 s, +30 s)``
-waveforms from a canonical HDF5 file into clean, bounded signal (and optional
-noise) tensors for both classical DOA estimators and neural DA-MUSIC models.
+Vectorized NumPy/SciPy DSP core that transforms raw ``[-30 s, +30 s)`` waveforms
+from a canonical HDF5 file into clean, bounded signal (and optional noise) arrays
+for both classical DOA estimators and neural DA-MUSIC models.
 
 Ordered DSP flow (applied to 2D ``(M, T)`` or 3D ``(B, M, T)`` arrays):
   1. Subarray selection (``keep_stations`` / ``drop_stations``) + zero masked channels.
@@ -13,16 +13,17 @@ Ordered DSP flow (applied to 2D ``(M, T)`` or 3D ``(B, M, T)`` arrays):
   5. Exact window slicing around ``p_sample_idx`` (``signal_win``, optional ``noise_win``).
   6. Mask-safe normalization (``event_rms``, ``channel_rms``, ``noise_rms``, or ``none``).
 
-Quick visual & numerical sanity check on real GERES data:
-    .venv/bin/python -m pipeline.preprocess --h5 data/geres/geres_raw.h5 --plot
+Public API:
+    PreprocessConfig, resolve_station_indices, preprocess_waveforms, DetrendMode, NormMode
+
+For visual & CLI inspection on real GERES data, see ``pipeline.inspect_preprocess``.
 """
 from __future__ import annotations
 
-import argparse
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, cast
 
 import numpy as np
 from scipy.signal import butter, detrend, sosfiltfilt
@@ -34,6 +35,7 @@ NormMode = Literal["none", "event_rms", "channel_rms", "noise_rms"]
 
 @lru_cache(maxsize=16)
 def _cached_tukey(t_len: int, alpha: float) -> np.ndarray:
+    """Cache the cosine taper window across repeated single-event calls."""
     w = tukey(t_len, alpha=alpha)
     w.setflags(write=False)
     return w
@@ -41,7 +43,8 @@ def _cached_tukey(t_len: int, alpha: float) -> np.ndarray:
 
 @lru_cache(maxsize=16)
 def _cached_butter_sos(order: int, fmin: float, fmax: float, fs: float) -> np.ndarray:
-    return butter(order, [fmin, fmax], btype="bandpass", fs=fs, output="sos")
+    """Cache Butterworth SOS filter coefficients across repeated single-event calls."""
+    return np.asarray(butter(order, [fmin, fmax], btype="bandpass", fs=fs, output="sos"), dtype=np.float64)
 
 
 @dataclass(frozen=True)
@@ -49,7 +52,7 @@ class PreprocessConfig:
     """Runtime DSP configuration for Block 1 (nothing is baked into raw HDF5)."""
 
     detrend_type: DetrendMode = "linear"
-    taper_alpha: float = 0.10  # Tukey alpha=0.10 -> 5% cosine taper each end
+    taper_alpha: float = 0.10  # Tukey alpha=0.10 -> 5% cosine taper on each end
     bandpass_enabled: bool = True
     fmin: float = 1.5  # Hz (use 0.8-3.0 Hz for lower-frequency teleseismic P)
     fmax: float = 6.0  # Hz
@@ -62,9 +65,9 @@ class PreprocessConfig:
     eps: float = 1e-12
 
     def __post_init__(self) -> None:
-        if self.keep_stations is not None and not isinstance(self.keep_stations, tuple):
+        if self.keep_stations is not None:
             object.__setattr__(self, "keep_stations", tuple(self.keep_stations))
-        if self.drop_stations is not None and not isinstance(self.drop_stations, tuple):
+        if self.drop_stations is not None:
             object.__setattr__(self, "drop_stations", tuple(self.drop_stations))
         if self.keep_stations is not None and self.drop_stations is not None:
             raise ValueError("Set at most one of 'keep_stations' or 'drop_stations'.")
@@ -99,9 +102,13 @@ def resolve_station_indices(
     if station_names is None:
         raise ValueError("'station_names' is required when filtering by station name.")
 
-    name_set = set(station_names)
-    requested = set(keep_stations) if keep_stations is not None else set(drop_stations)  # type: ignore[arg-type]
-    unknown = sorted(requested - name_set)
+    if keep_stations is not None:
+        requested = set(keep_stations)
+    elif drop_stations is not None:
+        requested = set(drop_stations)
+    else:
+        return None
+    unknown = sorted(requested - set(station_names))
     if unknown:
         raise ValueError(f"Unknown station name(s): {unknown}")
 
@@ -114,7 +121,7 @@ def resolve_station_indices(
     return idx
 
 
-def apply_station_filter(
+def _apply_station_filter(
     waveforms: np.ndarray,
     station_mask: np.ndarray | None = None,
     station_names: Sequence[str] | None = None,
@@ -140,10 +147,10 @@ def apply_station_filter(
         raise ValueError(f"geom_enu_km shape {geom_out.shape} does not match ({m}, 3)")
 
     idx = resolve_station_indices(names_out, keep_stations, drop_stations)
-    if idx is not None:
+    if idx is not None and names_out is not None:
         wf = wf[..., idx, :]
         mask = mask[..., idx]
-        names_out = [names_out[i] for i in idx]  # type: ignore[index]
+        names_out = [names_out[i] for i in idx]
         if geom_out is not None:
             geom_out = geom_out[idx]
 
@@ -152,13 +159,13 @@ def apply_station_filter(
     return wf, mask, names_out, geom_out
 
 
-def slice_window(
+def _slice_window(
     waveforms: np.ndarray, fs: float, p_sample_idx: int, win_sec: tuple[float, float]
 ) -> np.ndarray:
     """Slice ``[p_sample_idx + win_sec[0]*fs : p_sample_idx + win_sec[1]*fs]`` strictly."""
     t_len = waveforms.shape[-1]
-    i0 = p_sample_idx + int(round(win_sec[0] * fs))
-    i1 = p_sample_idx + int(round(win_sec[1] * fs))
+    i0 = p_sample_idx + round(win_sec[0] * fs)
+    i1 = p_sample_idx + round(win_sec[1] * fs)
     if i0 < 0 or i1 > t_len or i1 <= i0:
         raise ValueError(
             f"Window {win_sec} s -> samples [{i0}:{i1}] is invalid for length T={t_len} (p_idx={p_sample_idx})."
@@ -166,7 +173,7 @@ def slice_window(
     return waveforms[..., i0:i1].copy()
 
 
-def normalize_waveforms(
+def _normalize_waveforms(
     signal: np.ndarray,
     station_mask: np.ndarray | None = None,
     noise: np.ndarray | None = None,
@@ -182,19 +189,20 @@ def normalize_waveforms(
     noi = None if noise is None else np.asarray(noise, dtype=np.float64)
     mask = np.ones(sig.shape[:-1], dtype=bool) if station_mask is None else np.asarray(station_mask, dtype=bool)
 
-    if mode == "none":
+    mode_str = cast(str, mode)
+    if mode_str == "none":
         sig_out = np.where(mask[..., None], sig, 0.0)
         noi_out = None if noi is None else np.where(mask[..., None], noi, 0.0)
         return sig_out, noi_out
 
-    if mode == "event_rms":
-        # Single scalar RMS per event over valid stations -> preserves inter-station gains & subspace!
+    if mode_str == "event_rms":
+        # Single scalar RMS per event over valid stations -> preserves inter-station gains & subspace.
         valid_sq = np.where(mask[..., None], sig**2, 0.0)
         denom = np.maximum(mask.sum(axis=-1, keepdims=True) * sig.shape[-1], 1)
         scale = np.sqrt(valid_sq.sum(axis=(-2, -1), keepdims=True) / denom[..., None])
-    elif mode == "channel_rms":
+    elif mode_str == "channel_rms":
         scale = np.sqrt(np.mean(sig**2, axis=-1, keepdims=True))
-    elif mode == "noise_rms":
+    elif mode_str == "noise_rms":
         if noi is None:
             raise ValueError("mode='noise_rms' requires a non-None noise array.")
         scale = np.sqrt(np.mean(noi**2, axis=-1, keepdims=True))
@@ -224,12 +232,12 @@ def preprocess_waveforms(
     if cfg.bandpass_enabled and cfg.fmax >= 0.5 * fs:
         raise ValueError(f"fmax={cfg.fmax} Hz must be strictly below Nyquist ({0.5 * fs} Hz).")
 
-    wf, mask, names_out, geom_out = apply_station_filter(
+    wf, mask, names_out, geom_out = _apply_station_filter(
         waveforms, station_mask, station_names, geom_enu_km, cfg.keep_stations, cfg.drop_stations
     )
     if wf.size == 0:
-        sig = slice_window(wf.astype(np.float32), fs, p_sample_idx, cfg.signal_win)
-        noi = None if cfg.noise_win is None else slice_window(wf.astype(np.float32), fs, p_sample_idx, cfg.noise_win)
+        sig = _slice_window(wf.astype(np.float32), fs, p_sample_idx, cfg.signal_win)
+        noi = None if cfg.noise_win is None else _slice_window(wf.astype(np.float32), fs, p_sample_idx, cfg.noise_win)
         out: dict[str, Any] = {
             "signal": sig, "noise": noi, "station_mask": mask,
             "station_names": names_out, "geom_enu_km": geom_out,
@@ -256,9 +264,9 @@ def preprocess_waveforms(
         x = sosfiltfilt(sos, x, axis=-1)
 
     x = np.where(mask[..., None], x, 0.0)
-    sig = slice_window(x, fs, p_sample_idx, cfg.signal_win)
-    noi = None if cfg.noise_win is None else slice_window(x, fs, p_sample_idx, cfg.noise_win)
-    sig, noi = normalize_waveforms(sig, station_mask=mask, noise=noi, mode=cfg.normalization, eps=cfg.eps)
+    sig = _slice_window(x, fs, p_sample_idx, cfg.signal_win)
+    noi = None if cfg.noise_win is None else _slice_window(x, fs, p_sample_idx, cfg.noise_win)
+    sig, noi = _normalize_waveforms(sig, station_mask=mask, noise=noi, mode=cfg.normalization, eps=cfg.eps)
 
     result: dict[str, Any] = {
         "signal": sig.astype(np.float32),
@@ -270,144 +278,3 @@ def preprocess_waveforms(
     if return_full:
         result["full_filtered"] = x.astype(np.float32)
     return result
-
-
-# --------------------------------------------------------------------------- #
-# Quick-start diagnostic CLI & visual sanity check
-# --------------------------------------------------------------------------- #
-def _plot_diagnostic(
-    h5_path: Path, event_h5_idx: int, cfg: PreprocessConfig, avail_pct: np.ndarray, out_png: Path
-) -> None:
-    import h5py
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    with h5py.File(h5_path, "r") as f:
-        fs = float(f.attrs["fs"])
-        p_idx = int(f.attrs["p_sample_idx"])
-        raw = f["waveforms"][event_h5_idx]
-        mask = f["station_mask"][event_h5_idx] if "station_mask" in f else np.ones(raw.shape[0], dtype=bool)
-        names = f["station_names"].asstr()[:].tolist() if "station_names" in f else [f"S{i}" for i in range(raw.shape[0])]
-        arid = int(f["event_id"][event_h5_idx]) if "event_id" in f else event_h5_idx
-        bsnr = float(f["beam_snr"][event_h5_idx]) if "beam_snr" in f else float("nan")
-        coh = float(f["coherence"][event_h5_idx]) if "coherence" in f else float("nan")
-
-    res = preprocess_waveforms(raw, fs, p_idx, cfg, station_mask=mask, station_names=names, return_full=True)
-    active_idx = np.flatnonzero(res["station_mask"])
-    if active_idx.size == 0:
-        raise ValueError(f"Event {event_h5_idx} (arid={arid}) has zero active stations after filtering.")
-    ref_i = int(active_idx[0])
-    ref_name = res["station_names"][ref_i]
-    raw_ref_i = names.index(ref_name)
-
-    t_full = (np.arange(raw.shape[-1]) - p_idx) / fs
-    raw_dm = raw[raw_ref_i].astype(np.float64) - np.mean(raw[raw_ref_i])
-    filt = res["full_filtered"][ref_i]
-    filt_label = f"Filtered ({cfg.fmin}-{cfg.fmax} Hz)" if cfg.bandpass_enabled else "Preprocessed (no bandpass)"
-
-    fig, axes = plt.subplots(3, 1, figsize=(11, 9))
-    # Panel 1: Raw vs Filtered 60 s trace
-    ax = axes[0]
-    ax.plot(t_full, raw_dm / max(np.max(np.abs(raw_dm)), 1e-12), lw=0.7, alpha=0.5, label="Raw (demeaned, norm)")
-    ax.plot(t_full, filt / max(np.max(np.abs(filt)), 1e-12), lw=0.9, label=filt_label)
-    if cfg.noise_win is not None:
-        ax.axvspan(*cfg.noise_win, color="tab:gray", alpha=0.18, label="noise_win")
-    ax.axvspan(*cfg.signal_win, color="tab:orange", alpha=0.25, label="signal_win")
-    ax.axvline(0.0, color="crimson", ls="--", lw=1.1, label="P arrival (t=0)")
-    ax.set(
-        ylabel="Norm. amp", xlabel="Time relative to P [s]",
-        title=f"Event arid={arid} | ref={ref_name} | beam_snr={bsnr:.2f}, coh={coh:.2f}",
-    )
-    ax.legend(loc="upper left", ncol=3, fontsize=8)
-
-    # Panel 2: Signal window multi-station image
-    ax = axes[1]
-    sig = res["signal"]
-    vmax = float(np.percentile(np.abs(sig[res["station_mask"]]), 98)) or 1.0
-    ax.imshow(
-        sig, aspect="auto", cmap="RdBu_r", vmin=-vmax, vmax=vmax,
-        extent=[cfg.signal_win[0], cfg.signal_win[1], len(res["station_names"]) - 0.5, -0.5],
-    )
-    ax.axvline(0.0, color="k", ls="--", lw=1.0)
-    ax.set_yticks(range(len(res["station_names"])))
-    ax.set_yticklabels(res["station_names"], fontsize=7)
-    ax.set(xlabel="Time relative to P [s]", title=f"Preprocessed Signal Window ({cfg.normalization}, shape={sig.shape})")
-
-    # Panel 3: Station availability across filtered dataset (matches retained stations)
-    ax = axes[2]
-    plot_names = res["station_names"]
-    colors = ["tab:red" if p < 50.0 else "tab:blue" for p in avail_pct]
-    ax.bar(range(len(plot_names)), avail_pct, color=colors)
-    ax.set_xticks(range(len(plot_names)))
-    ax.set_xticklabels(plot_names, rotation=45, ha="right", fontsize=8)
-    ax.set(ylim=(0, 105), ylabel="Active [%]", title="Station Availability Across Selected Events")
-
-    fig.tight_layout()
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_png, dpi=140)
-    plt.close(fig)
-    print(f"Saved diagnostic plot -> {out_png}")
-
-
-def main() -> None:
-    from pipeline.dataset import H5SeismicDataset
-
-    parser = argparse.ArgumentParser(description="Quick sanity check & visual inspection for Block 1 preprocessing.")
-    parser.add_argument("--h5", default="data/geres/geres_raw.h5", help="Canonical raw HDF5 path")
-    parser.add_argument("--phases", default="P,Pn", help="Comma-separated phases or 'all'")
-    parser.add_argument("--fmin", type=float, default=1.5)
-    parser.add_argument("--fmax", type=float, default=6.0)
-    parser.add_argument("--no-bandpass", action="store_true")
-    parser.add_argument("--norm", default="event_rms", choices=["none", "event_rms", "channel_rms", "noise_rms"])
-    parser.add_argument("--signal-win", type=float, nargs=2, default=(-0.5, 3.5))
-    parser.add_argument("--noise-win", type=float, nargs=2, default=(-25.0, -3.0))
-    parser.add_argument("--drop-stations", nargs="*", default=None)
-    parser.add_argument("--event-idx", type=int, default=None, help="Dataset index to inspect (default: cleanest event)")
-    parser.add_argument("--plot", action="store_true", help="Save a 3-panel diagnostic PNG")
-    parser.add_argument("--out", default=None, help="Plot output PNG path (default: <h5_dir>/preprocess_check.png)")
-    args = parser.parse_args()
-
-    phases = None if args.phases.lower() == "all" else tuple(p.strip() for p in args.phases.split(",") if p.strip())
-    cfg = PreprocessConfig(
-        bandpass_enabled=not args.no_bandpass, fmin=args.fmin, fmax=args.fmax,
-        signal_win=tuple(args.signal_win), noise_win=tuple(args.noise_win),
-        drop_stations=tuple(args.drop_stations) if args.drop_stations else None,
-        normalization=args.norm,
-    )
-    ds = H5SeismicDataset(args.h5, split="all", phases=phases, preprocess=cfg, cache_in_memory=False, as_torch=False)
-    info = ds.summary()
-    print(f"=== Block 1 Sanity Check: {args.h5} ===")
-    print(f"Selected events (phases={phases}): {info['n_selected']} / {info['n_total']} | fs={ds.fs} Hz")
-    print(f"Split x Bucket counts: {info['split_bucket_counts']}")
-    low_sta = {k: round(v, 1) for k, v in info["station_availability_pct"].items() if v < 99.0}
-    print(f"Stations <99% active: {low_sta or 'none (all >=99%)'}")
-
-    if len(ds) == 0:
-        return
-    if args.event_idx is not None:
-        pick = args.event_idx
-    else:
-        snrs = info["selected_beam_snr"]
-        pick = int(np.nanargmax(snrs)) if np.any(np.isfinite(snrs)) else 0
-
-    sample = ds[pick]
-    x, m = sample["x"], sample["station_mask"]
-    masked_max = float(np.max(np.abs(x[~m]))) if np.any(~m) else 0.0
-    valid_rms = float(np.sqrt(np.mean(x[m] ** 2))) if np.any(m) else 0.0
-    noise_shape = sample["noise"].shape if "noise" in sample else None
-    print(
-        f"Sample[{pick}] arid={sample['meta']['event_id']} phase={sample['meta']['iphase']} "
-        f"x.shape={x.shape} noise.shape={noise_shape} active={int(m.sum())}/{len(m)} "
-        f"valid_rms={valid_rms:.4f} max|masked|={masked_max:.1e} finite={bool(np.all(np.isfinite(x)))}"
-    )
-
-    if args.plot:
-        out_png = Path(args.out) if args.out else Path(args.h5).with_name("preprocess_check.png")
-        avail_arr = np.array(list(info["station_availability_pct"].values()), dtype=np.float64)
-        _plot_diagnostic(Path(args.h5), int(ds.indices[pick]), cfg, avail_arr, out_png)
-
-
-if __name__ == "__main__":
-    main()

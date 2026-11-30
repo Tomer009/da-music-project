@@ -8,20 +8,37 @@ Data-leakage guardrail:
     External benchmark estimates (``idc_az_rad``, ``idc_slow_skm``) are NEVER
     placed inside ``sample["x"]`` or model inputs; they live strictly under
     ``sample["meta"]`` for evaluation table comparisons only.
+
+Public API:
+    H5SeismicDataset, SplitName, BucketName
 """
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, cast
 
 import h5py
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from data_prep.schema import SPLIT_TEST, SPLIT_TRAIN, SPLIT_VAL, validate_h5
-from pipeline.preprocess import PreprocessConfig, preprocess_waveforms, resolve_station_indices
+from data_prep.schema import (
+    SPLIT_TEST,
+    SPLIT_TRAIN,
+    SPLIT_VAL,
+    h5_attr_float,
+    h5_attr_int,
+    h5_dataset,
+    h5_str_list,
+    validate_h5,
+)
+from pipeline.preprocess import (
+    PreprocessConfig,
+    preprocess_waveforms,
+    resolve_station_indices,
+)
 
 SplitName = Literal["train", "val", "test", "all"]
 BucketName = Literal["all", "clean", "hard"]
@@ -31,7 +48,65 @@ CLEAN_MIN_BEAM_SNR = 4.0
 CLEAN_MIN_COHERENCE = 0.50
 
 
-class H5SeismicDataset(Dataset):
+def _build_selection_mask(
+    n_total: int,
+    splits: np.ndarray,
+    split: SplitName,
+    phases: tuple[str, ...] | None,
+    iphase: np.ndarray | None,
+    bucket: BucketName,
+    beam_snr: np.ndarray | None,
+    coherence: np.ndarray | None,
+    clipped: np.ndarray,
+) -> np.ndarray:
+    """Compute boolean event selection mask from split, phase, and QC bucket criteria."""
+    keep = np.ones(n_total, dtype=bool)
+    if split != "all":
+        keep &= splits == _SPLIT_MAP[split]
+    if phases is not None and iphase is not None:
+        keep &= np.isin(iphase, list(phases))
+    if bucket != "all":
+        if beam_snr is None or (bucket == "clean" and coherence is None):
+            raise ValueError(f"bucket={bucket!r} requires 'beam_snr' (and 'coherence' for 'clean') in HDF5.")
+        if bucket == "clean":
+            assert coherence is not None
+            keep &= (beam_snr >= CLEAN_MIN_BEAM_SNR) & (coherence >= CLEAN_MIN_COHERENCE) & (~clipped)
+        else:
+            keep &= beam_snr < CLEAN_MIN_BEAM_SNR
+    return keep
+
+
+def _build_waveform_cache(
+    wf_ds: h5py.Dataset,
+    indices: np.ndarray,
+    raw_mask: np.ndarray,
+    raw_names: list[str],
+    raw_geom: np.ndarray,
+    fs: float,
+    p_sample_idx: int,
+    config: PreprocessConfig,
+    include_noise: bool,
+    chunk_size: int,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Preprocess selected events in bounded RAM chunks and return cached float32 arrays."""
+    xs: list[np.ndarray] = []
+    nois: list[np.ndarray] = []
+    for i0 in range(0, len(indices), chunk_size):
+        sub_idx = indices[i0 : i0 + chunk_size]
+        out = preprocess_waveforms(
+            np.asarray(wf_ds[sub_idx], dtype=np.float32),
+            fs, p_sample_idx, config,
+            station_mask=raw_mask[sub_idx], station_names=raw_names, geom_enu_km=raw_geom,
+        )
+        xs.append(out["signal"])
+        if include_noise and out["noise"] is not None:
+            nois.append(out["noise"])
+    x_cache = np.concatenate(xs, axis=0)
+    noise_cache = np.concatenate(nois, axis=0) if (include_noise and nois) else None
+    return x_cache, noise_cache
+
+
+class H5SeismicDataset(Dataset[dict[str, Any]]):
     """Dataset wrapper around a canonical raw HDF5 file + Block 1 preprocessing."""
 
     def __init__(
@@ -40,116 +115,81 @@ class H5SeismicDataset(Dataset):
         split: SplitName = "all",
         phases: Sequence[str] | str | None = ("P", "Pn"),
         bucket: BucketName = "all",
-        exclude_clipped: bool = False,
-        min_channels: int | None = None,
         preprocess: PreprocessConfig | None = None,
         cache_in_memory: bool = True,
         include_noise: bool = True,
         as_torch: bool = True,
         chunk_size: int = 256,
     ) -> None:
-        if split not in ("train", "val", "test", "all"):
+        if cast(str, split) not in ("train", "val", "test", "all"):
             raise ValueError(f"split must be 'train', 'val', 'test', or 'all'; got {split!r}")
-        if bucket not in ("all", "clean", "hard"):
+        if cast(str, bucket) not in ("all", "clean", "hard"):
             raise ValueError(f"bucket must be 'all', 'clean', or 'hard'; got {bucket!r}")
 
         self.h5_path = Path(h5_path)
         self.split = split
         self.phases = (phases,) if isinstance(phases, str) else (tuple(phases) if phases is not None else None)
         self.bucket = bucket
-        self.exclude_clipped = exclude_clipped
-        self.min_channels = min_channels
         self.config = preprocess or PreprocessConfig()
         self.cache_in_memory = cache_in_memory
         self.include_noise = include_noise and (self.config.noise_win is not None)
         self.as_torch = as_torch
 
-        # Validate contract before loading anything.
         self._schema_info = validate_h5(self.h5_path)
         self._h5_handle: h5py.File | None = None
         self._h5_pid: int | None = None
+        self._x_cache: np.ndarray | None = None
+        self._noise_cache: np.ndarray | None = None
 
         with h5py.File(self.h5_path, "r") as f:
-            self.fs = float(f.attrs["fs"])
-            self.p_sample_idx = int(f.attrs["p_sample_idx"])
-            n_total, m_raw, _ = f["waveforms"].shape
+            self.fs = h5_attr_float(f, "fs")
+            self.p_sample_idx = h5_attr_int(f, "p_sample_idx")
+            wf_ds = h5_dataset(f, "waveforms")
+            n_total, m_raw, _ = wf_ds.shape
             self.n_total = n_total
 
-            raw_geom = f["geom_enu_km"][:].astype(np.float32)
-            raw_names = (
-                f["station_names"].asstr()[:].tolist()
-                if "station_names" in f
-                else [f"STA{i:02d}" for i in range(m_raw)]
-            )
-            has_real_names = "station_names" in f
-            if not has_real_names and (self.config.keep_stations or self.config.drop_stations):
+            raw_geom = np.asarray(h5_dataset(f, "geom_enu_km")[:], dtype=np.float32)
+            has_names = "station_names" in f
+            raw_names = h5_str_list(h5_dataset(f, "station_names")) if has_names else [f"STA{i:02d}" for i in range(m_raw)]
+            if not has_names and (self.config.keep_stations or self.config.drop_stations):
                 raise ValueError("Cannot filter stations by name when HDF5 lacks 'station_names'.")
 
             sta_idx = resolve_station_indices(raw_names, self.config.keep_stations, self.config.drop_stations)
             self.station_names = raw_names if sta_idx is None else [raw_names[i] for i in sta_idx]
             self.geom_enu_km = raw_geom if sta_idx is None else raw_geom[sta_idx]
 
-            splits = f["split"][:]
-            raw_mask = f["station_mask"][:] if "station_mask" in f else np.ones((n_total, m_raw), dtype=bool)
-            eff_mask = raw_mask if sta_idx is None else raw_mask[:, sta_idx]
-            iphase = f["iphase"].asstr()[:] if "iphase" in f else None
-            clipped = f["clipped"][:] if "clipped" in f else np.zeros(n_total, dtype=bool)
-            beam_snr = f["beam_snr"][:].astype(np.float32) if "beam_snr" in f else None
-            coherence = f["coherence"][:].astype(np.float32) if "coherence" in f else None
+            splits = np.asarray(h5_dataset(f, "split")[:], dtype=np.int8)
+            raw_mask = np.asarray(h5_dataset(f, "station_mask")[:], dtype=bool) if "station_mask" in f else np.ones((n_total, m_raw), dtype=bool)
+            iphase = np.asarray(h5_str_list(h5_dataset(f, "iphase")), dtype=object) if "iphase" in f else None
+            clipped = np.asarray(h5_dataset(f, "clipped")[:], dtype=bool) if "clipped" in f else np.zeros(n_total, dtype=bool)
+            beam_snr = np.asarray(h5_dataset(f, "beam_snr")[:], dtype=np.float32) if "beam_snr" in f else None
+            coherence = np.asarray(h5_dataset(f, "coherence")[:], dtype=np.float32) if "coherence" in f else None
 
-            keep = np.ones(n_total, dtype=bool)
-            if split != "all":
-                keep &= splits == _SPLIT_MAP[split]
-            if self.phases is not None and iphase is not None:
-                keep &= np.isin(iphase, list(self.phases))
-            if bucket != "all":
-                if beam_snr is None or (bucket == "clean" and coherence is None):
-                    raise ValueError(f"bucket={bucket!r} requires 'beam_snr' (and 'coherence' for 'clean') in HDF5.")
-                if bucket == "clean":
-                    keep &= (beam_snr >= CLEAN_MIN_BEAM_SNR) & (coherence >= CLEAN_MIN_COHERENCE) & (~clipped)
-                else:
-                    keep &= beam_snr < CLEAN_MIN_BEAM_SNR
-            if exclude_clipped:
-                keep &= ~clipped
-            if min_channels is not None:
-                keep &= eff_mask.sum(axis=1) >= min_channels
-
+            keep = _build_selection_mask(n_total, splits, split, self.phases, iphase, bucket, beam_snr, coherence, clipped)
             self.indices = np.flatnonzero(keep).astype(np.int64)
             sel = self.indices
 
-            # Store lightweight per-event metadata arrays in RAM (strictly separate from waveforms!).
-            self._true_baz = f["true_baz_rad"][sel].astype(np.float32)
+            # Lightweight per-event metadata kept in RAM (strictly separate from waveforms).
+            eff_mask = raw_mask if sta_idx is None else raw_mask[:, sta_idx]
+            self._true_baz = np.asarray(h5_dataset(f, "true_baz_rad")[sel], dtype=np.float32)
             self._splits = splits[sel].astype(np.int8)
             self._station_mask = eff_mask[sel].astype(bool)
             self._raw_station_mask = raw_mask[sel].astype(bool)
             self._raw_station_names = raw_names
-            self._event_id = f["event_id"][sel].astype(np.int64) if "event_id" in f else sel.copy()
-            self._origin_id = f["origin_id"][sel].astype(np.int64) if "origin_id" in f else np.full(len(sel), -1, dtype=np.int64)
-            self._iphase = iphase[sel].tolist() if iphase is not None else [""] * len(sel)
+            self._event_id = np.asarray(h5_dataset(f, "event_id")[sel], dtype=np.int64) if "event_id" in f else sel.copy()
+            self._origin_id = np.asarray(h5_dataset(f, "origin_id")[sel], dtype=np.int64) if "origin_id" in f else np.full(len(sel), -1, dtype=np.int64)
+            self._iphase = [str(v) for v in iphase[sel].tolist()] if iphase is not None else [""] * len(sel)
             self._beam_snr = beam_snr[sel] if beam_snr is not None else np.full(len(sel), np.nan, dtype=np.float32)
             self._coherence = coherence[sel] if coherence is not None else np.full(len(sel), np.nan, dtype=np.float32)
             self._clipped = clipped[sel].astype(bool)
-            self._idc_az = f["idc_az_rad"][sel].astype(np.float32) if "idc_az_rad" in f else np.full(len(sel), np.nan, dtype=np.float32)
-            self._idc_slow = f["idc_slow_skm"][sel].astype(np.float32) if "idc_slow_skm" in f else np.full(len(sel), np.nan, dtype=np.float32)
+            self._idc_az = np.asarray(h5_dataset(f, "idc_az_rad")[sel], dtype=np.float32) if "idc_az_rad" in f else np.full(len(sel), np.nan, dtype=np.float32)
+            self._idc_slow = np.asarray(h5_dataset(f, "idc_slow_skm")[sel], dtype=np.float32) if "idc_slow_skm" in f else np.full(len(sel), np.nan, dtype=np.float32)
 
-            # Optional chunked preprocessing cache (keeps peak RAM low even for 8k events).
-            self._x_cache: np.ndarray | None = None
-            self._noise_cache: np.ndarray | None = None
             if cache_in_memory and len(sel) > 0:
-                xs, nois = [], []
-                for i0 in range(0, len(sel), chunk_size):
-                    sub_idx = sel[i0 : i0 + chunk_size]
-                    wf_chunk = f["waveforms"][sub_idx]
-                    m_chunk = raw_mask[sub_idx]
-                    out = preprocess_waveforms(
-                        wf_chunk, self.fs, self.p_sample_idx, self.config,
-                        station_mask=m_chunk, station_names=raw_names, geom_enu_km=raw_geom,
-                    )
-                    xs.append(out["signal"])
-                    if self.include_noise:
-                        nois.append(out["noise"])
-                self._x_cache = np.concatenate(xs, axis=0)
-                self._noise_cache = np.concatenate(nois, axis=0) if self.include_noise else None
+                self._x_cache, self._noise_cache = _build_waveform_cache(
+                    wf_ds, sel, raw_mask, raw_names, raw_geom,
+                    self.fs, self.p_sample_idx, self.config, self.include_noise, chunk_size,
+                )
 
     def __getstate__(self) -> dict[str, Any]:
         """Exclude open h5py.File handle so macOS spawn DataLoader workers pickle cleanly."""
@@ -176,7 +216,7 @@ class H5SeismicDataset(Dataset):
         self.close()
 
     def __len__(self) -> int:
-        return int(len(self.indices))
+        return len(self.indices)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         n = len(self.indices)
@@ -191,9 +231,9 @@ class H5SeismicDataset(Dataset):
             mask = self._station_mask[idx]
         else:
             f = self._get_h5()
-            raw_idx = int(self.indices[idx])
+            raw_wf = np.asarray(h5_dataset(f, "waveforms")[int(self.indices[idx])], dtype=np.float32)
             out = preprocess_waveforms(
-                f["waveforms"][raw_idx], self.fs, self.p_sample_idx, self.config,
+                raw_wf, self.fs, self.p_sample_idx, self.config,
                 station_mask=self._raw_station_mask[idx], station_names=self._raw_station_names,
             )
             x, noi, mask = out["signal"], out["noise"], out["station_mask"]

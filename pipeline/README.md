@@ -3,7 +3,7 @@
 Every block in `pipeline/` lives in its own compact, single-responsibility file with an explicit tensor contract and dedicated unit tests under `tests/`.
 
 ## Current Status
-- **Block 1 (Complete):** [preprocess.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/preprocess.py) + [dataset.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/dataset.py)
+- **Block 1 (Complete):** [preprocess.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/preprocess.py) (pure DSP) + [dataset.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/dataset.py) (`H5SeismicDataset`) + [inspect_preprocess.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/inspect_preprocess.py) (diagnostic CLI & plotter)
 - **Upcoming Blocks:** `covariance/` (Welch SCM, GRU, Attention) → `subspace/` (EVD) → `spectrum/` (Bartlett, Capon, Broadband MUSIC) → `peaks/` (Classical, MLP) → `metrics.py` & `runner.py`.
 
 ---
@@ -56,8 +56,8 @@ Each `ds[i]` returns a PyTorch `DataLoader`-ready dictionary:
 .venv/bin/pytest tests/test_preprocess.py -v
 
 # Print dataset split/bucket stats + save 3-panel diagnostic PNG
-.venv/bin/python -m pipeline.preprocess --h5 data/geres/geres_raw.h5 --plot
+.venv/bin/python -m pipeline.inspect_preprocess --h5 data/geres/geres_raw.h5 --plot
 
 # Try teleseismic 0.8-3.0 Hz band and drop GEC4
-.venv/bin/python -m pipeline.preprocess --h5 data/geres/geres_raw.h5 --fmin 0.8 --fmax 3.0 --drop-stations GEC4 --plot
+.venv/bin/python -m pipeline.inspect_preprocess --h5 data/geres/geres_raw.h5 --fmin 0.8 --fmax 3.0 --drop-stations GEC4 --plot
 ```

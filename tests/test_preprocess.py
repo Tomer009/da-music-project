@@ -8,14 +8,14 @@ import numpy as np
 import pytest
 from torch.utils.data import DataLoader
 
-from data_prep.schema import SPLIT_TEST, SPLIT_TRAIN, SPLIT_VAL
 from pipeline.dataset import H5SeismicDataset
+from pipeline.inspect_preprocess import plot_diagnostic
 from pipeline.preprocess import (
+    NormMode,
     PreprocessConfig,
-    apply_station_filter,
-    normalize_waveforms,
+    _apply_station_filter,
+    _slice_window,
     preprocess_waveforms,
-    slice_window,
 )
 
 
@@ -138,8 +138,8 @@ def test_taper_before_bandpass_prevents_edge_ringing_in_windows():
 
 def test_slice_window_exact_sample_indices_and_bounds():
     ramp = np.arange(2400, dtype=np.float32)[None, :]
-    sig = slice_window(ramp, fs=40.0, p_sample_idx=1200, win_sec=(-0.5, 3.5))
-    noi = slice_window(ramp, fs=40.0, p_sample_idx=1200, win_sec=(-25.0, -3.0))
+    sig = _slice_window(ramp, fs=40.0, p_sample_idx=1200, win_sec=(-0.5, 3.5))
+    noi = _slice_window(ramp, fs=40.0, p_sample_idx=1200, win_sec=(-25.0, -3.0))
 
     assert sig.shape == (1, 160)
     assert sig[0, 0] == 1180.0 and sig[0, 20] == 1200.0 and sig[0, -1] == 1339.0
@@ -147,7 +147,7 @@ def test_slice_window_exact_sample_indices_and_bounds():
     assert noi[0, 0] == 200.0 and noi[0, -1] == 1079.0
 
     with pytest.raises(ValueError):
-        slice_window(ramp, fs=40.0, p_sample_idx=1200, win_sec=(-35.0, 0.0))
+        _slice_window(ramp, fs=40.0, p_sample_idx=1200, win_sec=(-35.0, 0.0))
 
 
 def test_apply_station_filter_keep_drop_and_mask_zeroing():
@@ -157,21 +157,22 @@ def test_apply_station_filter_keep_drop_and_mask_zeroing():
     wf[2] = np.nan  # Dead station with NaN junk
     mask = np.array([True, True, False, True])
 
-    wf_f, m_f, n_f, g_f = apply_station_filter(wf, mask, names, geom, drop_stations=("GEC4",))
+    wf_f, m_f, n_f, g_f = _apply_station_filter(wf, mask, names, geom, drop_stations=("GEC4",))
     assert n_f == ["GEA0", "GEB1", "GED1"]
+    assert g_f is not None
     assert wf_f.shape == (3, 100) and g_f.shape == (3, 3)
     assert m_f.tolist() == [True, True, True]
 
     # Without dropping, dead station NaN becomes exact 0.0
-    wf_z, _, _, _ = apply_station_filter(wf, mask, names, geom)
+    wf_z, _, _, _ = _apply_station_filter(wf, mask, names, geom)
     assert np.all(wf_z[2] == 0.0)
 
     with pytest.raises(ValueError, match="Unknown station"):
-        apply_station_filter(wf, mask, names, geom, drop_stations=("NOPE",))
+        _apply_station_filter(wf, mask, names, geom, drop_stations=("NOPE",))
 
 
 @pytest.mark.parametrize("mode", ["none", "event_rms", "channel_rms", "noise_rms"])
-def test_dead_masked_station_stays_zero_and_does_not_skew_normalization(mode):
+def test_dead_masked_station_stays_zero_and_does_not_skew_normalization(mode: NormMode) -> None:
     rng = np.random.default_rng(42)
     names = [f"S{i}" for i in range(6)]
     raw = rng.normal(0.0, 100.0, size=(6, 2400)).astype(np.float32)
@@ -213,7 +214,7 @@ def test_batch_3d_matches_single_2d_exact():
         np.testing.assert_allclose(batch["noise"][b], single["noise"], rtol=1e-6, atol=1e-6)
 
 
-def test_dataset_filtering_split_phase_bucket_clip_and_min_channels(tmp_path):
+def test_dataset_filtering_split_phase_bucket_and_clip(tmp_path: Path) -> None:
     p = tmp_path / "syn.h5"
     _make_synthetic_h5(p)
 
@@ -229,16 +230,16 @@ def test_dataset_filtering_split_phase_bucket_clip_and_min_channels(tmp_path):
     ds_hard = H5SeismicDataset(p, split="all", bucket="hard")
     assert ds_hard.indices.tolist() == [1, 7, 10]
 
-    # Train split with exclude_clipped=True: idx 0, 1, 2 (excludes idx 5 clipped)
-    ds_train = H5SeismicDataset(p, split="train", exclude_clipped=True)
-    assert ds_train.indices.tolist() == [0, 1, 2]
+    # Train split (P+Pn): idx 0, 1, 2, 5
+    ds_train = H5SeismicDataset(p, split="train")
+    assert ds_train.indices.tolist() == [0, 1, 2, 5]
 
-    # min_channels=5 fails because S2 is missing (only 4 active), returning empty dataset cleanly
-    ds_empty = H5SeismicDataset(p, min_channels=5)
+    # Unmatched phase filter returns an empty dataset cleanly without crashing
+    ds_empty = H5SeismicDataset(p, phases=("NONEXISTENT",))
     assert len(ds_empty) == 0
 
 
-def test_dataset_zero_idc_leakage_and_dataloader_collation(tmp_path):
+def test_dataset_zero_idc_leakage_and_dataloader_collation(tmp_path: Path) -> None:
     p1, p2 = tmp_path / "a.h5", tmp_path / "b.h5"
     _make_synthetic_h5(p1, idc_offset=0.0)
     _make_synthetic_h5(p2, idc_offset=2.5)  # Completely different IDC labels
@@ -265,9 +266,7 @@ def test_dataset_zero_idc_leakage_and_dataloader_collation(tmp_path):
     np.testing.assert_allclose(batch_cached["x"].numpy(), batch_spawn["x"].numpy(), atol=1e-6)
 
 
-def test_dataset_subarray_summary_and_plot_diagnostic(tmp_path):
-    from pipeline.preprocess import _plot_diagnostic
-
+def test_dataset_subarray_summary_and_plot_diagnostic(tmp_path: Path) -> None:
     p = tmp_path / "sub.h5"
     _make_synthetic_h5(p)
     cfg = PreprocessConfig(drop_stations=("S0",), detrend_type="demean", taper_alpha=0.0, noise_win=None)
@@ -280,10 +279,10 @@ def test_dataset_subarray_summary_and_plot_diagnostic(tmp_path):
     assert s0["x"].shape == (4, 160)
     assert "noise" not in s0
 
-    # _plot_diagnostic must succeed cleanly with drop_stations and no_bandpass
+    # plot_diagnostic must succeed cleanly with drop_stations and no_bandpass
     out_png = tmp_path / "diag.png"
     avail = np.array(list(info["station_availability_pct"].values()), dtype=np.float64)
-    _plot_diagnostic(p, int(ds.indices[0]), PreprocessConfig(drop_stations=("S0",), bandpass_enabled=False), avail, out_png)
+    plot_diagnostic(p, int(ds.indices[0]), PreprocessConfig(drop_stations=("S0",), bandpass_enabled=False), avail, out_png)
     assert out_png.is_file() and out_png.stat().st_size > 1000
 
 
