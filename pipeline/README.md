@@ -4,7 +4,8 @@ Every block in `pipeline/` lives in its own compact, single-responsibility file 
 
 ## Current Status
 - **Block 1 (Complete):** [preprocess.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/preprocess.py) (pure DSP) + [dataset.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/dataset.py) (`H5SeismicDataset`) + [inspect_preprocess.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/inspect_preprocess.py) (diagnostic CLI & plotter)
-- **Upcoming:** `doa/` algorithm blocks (`covariance/` → `subspace/` → `spectrum/` → `peaks/`) + `pipeline/metrics.py` & `pipeline/runner.py`.
+- **Block 2 (Complete):** `doa/` classical broadband 2D DOA blocks (see [doa/README.md](file:///Users/tomerbachar/Desktop/DA_MUSIC/doa/README.md)) + [metrics.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/metrics.py) (algorithm-agnostic circular metrics) + [runner.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/runner.py) (batched evaluation CLI)
+- **Upcoming (Block 3):** Neural DA-MUSIC models & training loop reusing `doa/subspace/evd.py`, `doa/spectrum/seismic_2d.py`, and `pipeline/metrics.py`.
 
 ---
 
@@ -51,15 +52,35 @@ Each `ds[i]` returns a PyTorch `DataLoader`-ready dictionary:
 
 ---
 
+## Block 2: `metrics.py` & `runner.py`
+
+### Algorithm-Agnostic Evaluation (`metrics.py`)
+Pure NumPy/PyTorch circular DOA metric module with zero HDF5 or DataLoader coupling (accepts NumPy arrays or CPU/MPS PyTorch tensors):
+- `wrap_error_rad(pred_rad, ref_rad)`: signed circular difference in $[-\pi, \pi)$ (`float64`, NaN-safe, zero warnings).
+- `bucket_masks(beam_snr, coherence, clipped)`: `"all"`, `"clean"`, and `"hard"` masks sharing exact `CLEAN_MIN_BEAM_SNR` / `CLEAN_MIN_COHERENCE` constants with `H5SeismicDataset`.
+- `compute_doa_metrics(...)`: `n`, `rmspe_rad`, `rmspe_deg`, `med_abs_deg`, `bias_deg`, `within_10_pct`, optional chordal `rmce` & `theta_eq_deg`, and optional `n_slow` & `slow_mae_skm`.
+- `evaluate_predictions(...)` & `format_metrics_table(rows)`: evaluates all methods across QC buckets against both `true_baz_rad` (with an `"IDC"` comparison row) and `idc_az_rad`/`idc_slow_skm`, rendering aligned Markdown tables.
+
+### Classical Evaluation CLI (`runner.py`)
+Runs batched classical 2D DOA evaluation (`BartlettBeamformer`, `CaponBeamformer`, `BroadbandMUSIC`) on any split of a canonical HDF5 file (defaults to `--split val` so `test` stays untouched during tuning), prints formatted tables, and optionally exports CSV via `--out-csv`.
+
+---
+
 ## Quick Verification Commands
 
 ```bash
-# Run Block 1 unit tests
-.venv/bin/pytest tests/test_preprocess.py -v
+# Run Block 1 & Block 2 unit tests
+.venv/bin/pytest tests/test_preprocess.py tests/test_doa.py tests/test_metrics.py -v
 
 # Print dataset split/bucket stats + save 3-panel diagnostic PNG
 .venv/bin/python -m pipeline.inspect_preprocess --h5 data/geres/geres_raw.h5 --plot
 
 # Try teleseismic 0.8-3.0 Hz band and drop GEC4
 .venv/bin/python -m pipeline.inspect_preprocess --h5 data/geres/geres_raw.h5 --fmin 0.8 --fmax 3.0 --drop-stations GEC4 --plot
+
+# Evaluate classical 2D DOA baselines on the validation split (auto CPU/MPS)
+.venv/bin/python -m pipeline.runner --h5 data/geres/geres_raw.h5 --split val --out-csv results/val_classical.csv
+
+# Teleseismic band / harmonic MUSIC ablation on pilot dataset
+.venv/bin/python -m pipeline.runner --h5 data/geres/geres_pilot_200.h5 --split all --fmin 0.8 --fmax 3.0 --music-mode harmonic
 ```

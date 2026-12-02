@@ -29,12 +29,15 @@ DA_MUSIC/
 ├── pipeline/                # Data loading, preprocessing & experiment plumbing (see pipeline/README.md)
 │   ├── preprocess.py        # Block 1: pure DSP (detrend, taper, zero-phase bandpass, slice, norm)
 │   ├── dataset.py           # Block 1: H5SeismicDataset (PyTorch/NumPy loader + bucket filters)
-│   └── inspect_preprocess.py# Block 1: diagnostic CLI & 3-panel visual sanity-check plotter
-├── doa/                     # Plug-and-play DOA algorithm building blocks & models
-│   ├── covariance/          # Upcoming: Welch cross-spectra, GRU, Spatio-Temporal Attention
-│   ├── subspace/            # Upcoming: stable Hermitian EVD
-│   ├── spectrum/            # Upcoming: 2D (az, slowness) Bartlett, Capon/MVDR, Broadband MUSIC
-│   └── peaks/               # Upcoming: classical argmax & learned MLP heads
+│   ├── inspect_preprocess.py# Block 1: diagnostic CLI & 3-panel visual sanity-check plotter
+│   ├── metrics.py           # Block 2: algorithm-agnostic circular DOA & slowness metrics
+│   └── runner.py            # Block 2: batched classical DOA baseline evaluation runner & CLI
+├── doa/                     # Plug-and-play DOA algorithm building blocks & models (see doa/README.md)
+│   ├── covariance/          # Block 2: differentiable Welch CSD covariance (welch.py); Block 3: neural cov
+│   ├── subspace/            # Block 2: mask-safe differentiable Hermitian EVD (evd.py)
+│   ├── spectrum/            # Block 2: 2D (az, slowness) Bartlett, Capon/MVDR, Broadband MUSIC (seismic_2d.py)
+│   ├── peaks/               # Block 2: global 2D argmax peak picker (argmax.py); Block 3: learned heads
+│   └── algorithms/          # Block 2: unified nn.Module classical wrappers (classical.py)
 ├── tests/                   # Per-block unit tests (run via pytest)
 ├── docs/                    # Paper & audit notes
 ├── legacy_reference/        # Original TVT23 reference code (read-only reference)
@@ -57,6 +60,9 @@ DA_MUSIC/
 
 # 4. Inspect dataset stats, verify Block 1 preprocessing, and generate a 3-panel diagnostic plot
 .venv/bin/python -m pipeline.inspect_preprocess --h5 data/geres/geres_raw.h5 --plot
+
+# 5. Evaluate classical 2D DOA baselines (Bartlett, Capon, Broadband MUSIC) on the validation split
+.venv/bin/python -m pipeline.runner --h5 data/geres/geres_raw.h5 --split val
 ```
 
 Open `data/geres/preprocess_check.png` to inspect:
