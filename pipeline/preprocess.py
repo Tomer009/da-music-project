@@ -102,12 +102,7 @@ def resolve_station_indices(
     if station_names is None:
         raise ValueError("'station_names' is required when filtering by station name.")
 
-    if keep_stations is not None:
-        requested = set(keep_stations)
-    elif drop_stations is not None:
-        requested = set(drop_stations)
-    else:
-        return None
+    requested = set(keep_stations) if keep_stations is not None else set(drop_stations or ())
     unknown = sorted(requested - set(station_names))
     if unknown:
         raise ValueError(f"Unknown station name(s): {unknown}")
@@ -125,10 +120,9 @@ def _apply_station_filter(
     waveforms: np.ndarray,
     station_mask: np.ndarray | None = None,
     station_names: Sequence[str] | None = None,
-    geom_enu_km: np.ndarray | None = None,
     keep_stations: Sequence[str] | None = None,
     drop_stations: Sequence[str] | None = None,
-) -> tuple[np.ndarray, np.ndarray, list[str] | None, np.ndarray | None]:
+) -> tuple[np.ndarray, np.ndarray, list[str] | None]:
     """Select subarray stations consistently and sanitize masked channels to exact 0.0."""
     wf = np.asarray(waveforms)
     if wf.ndim not in (2, 3):
@@ -142,21 +136,16 @@ def _apply_station_filter(
     names_out = list(station_names) if station_names is not None else None
     if names_out is not None and len(names_out) != m:
         raise ValueError(f"station_names length {len(names_out)} does not match M={m}")
-    geom_out = np.asarray(geom_enu_km, dtype=np.float32).copy() if geom_enu_km is not None else None
-    if geom_out is not None and geom_out.shape != (m, 3):
-        raise ValueError(f"geom_enu_km shape {geom_out.shape} does not match ({m}, 3)")
 
     idx = resolve_station_indices(names_out, keep_stations, drop_stations)
     if idx is not None and names_out is not None:
         wf = wf[..., idx, :]
         mask = mask[..., idx]
         names_out = [names_out[i] for i in idx]
-        if geom_out is not None:
-            geom_out = geom_out[idx]
 
     # Replace any junk/NaN in masked (dead/absent) channels with exact 0.0 (also copies wf).
     wf = np.where(mask[..., None], wf, 0.0)
-    return wf, mask, names_out, geom_out
+    return wf, mask, names_out
 
 
 def _slice_window(
@@ -222,7 +211,6 @@ def preprocess_waveforms(
     config: PreprocessConfig | None = None,
     station_mask: np.ndarray | None = None,
     station_names: Sequence[str] | None = None,
-    geom_enu_km: np.ndarray | None = None,
     return_full: bool = False,
 ) -> dict[str, Any]:
     """Run the complete Block 1 preprocessing pipeline on 2D ``(M, T)`` or 3D ``(B, M, T)`` data."""
@@ -232,16 +220,13 @@ def preprocess_waveforms(
     if cfg.bandpass_enabled and cfg.fmax >= 0.5 * fs:
         raise ValueError(f"fmax={cfg.fmax} Hz must be strictly below Nyquist ({0.5 * fs} Hz).")
 
-    wf, mask, names_out, geom_out = _apply_station_filter(
-        waveforms, station_mask, station_names, geom_enu_km, cfg.keep_stations, cfg.drop_stations
+    wf, mask, names_out = _apply_station_filter(
+        waveforms, station_mask, station_names, cfg.keep_stations, cfg.drop_stations
     )
     if wf.size == 0:
         sig = _slice_window(wf.astype(np.float32), fs, p_sample_idx, cfg.signal_win)
         noi = None if cfg.noise_win is None else _slice_window(wf.astype(np.float32), fs, p_sample_idx, cfg.noise_win)
-        out: dict[str, Any] = {
-            "signal": sig, "noise": noi, "station_mask": mask,
-            "station_names": names_out, "geom_enu_km": geom_out,
-        }
+        out: dict[str, Any] = {"signal": sig, "noise": noi, "station_mask": mask, "station_names": names_out}
         if return_full:
             out["full_filtered"] = wf.astype(np.float32)
         return out
@@ -251,8 +236,7 @@ def preprocess_waveforms(
 
     x = wf.astype(np.float64, copy=True)
     if cfg.detrend_type == "linear":
-        x = detrend(x, axis=-1, type="linear")
-        x -= x.mean(axis=-1, keepdims=True)
+        x = detrend(x, axis=-1, type="linear")  # removes both slope and mean
     elif cfg.detrend_type == "demean":
         x -= x.mean(axis=-1, keepdims=True)
 
@@ -273,7 +257,6 @@ def preprocess_waveforms(
         "noise": None if noi is None else noi.astype(np.float32),
         "station_mask": mask,
         "station_names": names_out,
-        "geom_enu_km": geom_out,
     }
     if return_full:
         result["full_filtered"] = x.astype(np.float32)

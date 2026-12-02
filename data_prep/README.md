@@ -26,6 +26,7 @@ Every downstream block in `pipeline/` reads **only** this contract, so future ar
 | Dataset / Attr | Shape | Dtype | Description |
 |---|---|---|---|
 | `waveforms` | `(N, M, T)` | `float32` | Raw un-filtered ADC counts (`0.0` where `station_mask == False`). Exact for `|x| <= 2^24` (GERES2025 converted max is `5.19e6`). |
+| `station_mask` | `(N, M)` | `bool` | `True` where sensor `m` had an intact gapless trace over `[-30, +30)` s (`>= 1` `True`/event; across all 8,056 GERES2025 events, `GEC4` is active `88.6%` / absent `11.4%`). |
 | `geom_enu_km` | `(M, 3)` | `float32` | Sensor coordinates `[East, North, Up]` in km relative to array reference `(48.845°N, 13.702°E, 1132 m)`. |
 | `true_baz_rad` | `(N,)` | `float32` | Geodesic array-to-event back-azimuth in `[0, 2π)` rad, clockwise from North (`0=N, π/2=E`). **Training ground truth.** |
 | `split` | `(N,)` | `int8` | Frozen split ID: `0=train` (80%), `1=val` (10%), `2=test` (10%), grouped by `origin_id` and stratified over 12 azimuth sectors. |
@@ -35,7 +36,6 @@ Every downstream block in `pipeline/` reads **only** this contract, so future ar
 ### Tier 2 — Standard Optional (Used Automatically When Present)
 | Dataset | Shape | Dtype | Description |
 |---|---|---|---|
-| `station_mask` | `(N, M)` | `bool` | `True` where sensor `m` had an intact gapless trace over `[-30, +30)` s (across all 8,056 GERES2025 events, `GEC4` is active `88.6%` / absent `11.4%`; in the first 200-event pilot it is absent `92.5%`). |
 | `station_names` | `(M,)` | `utf-8` | Canonical station names (`GEA0..GEA3`, `GEB1..GEB5`, `GEC1..GEC7` with `GEC2B`, `GED1..GED9`). |
 | `idc_az_rad` | `(N,)` | `float32` | IDC expert-bulletin azimuth `[0, 2π)` rad. **Benchmark comparison ONLY — NEVER neural model input.** |
 | `idc_slow_skm` | `(N,)` | `float32` | IDC slowness converted from `s/deg` to `s/km` (`÷ 111.195`). **Benchmark comparison ONLY — NEVER neural model input.** |

@@ -6,10 +6,11 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pytest
+import torch
 from torch.utils.data import DataLoader
 
 from pipeline.dataset import H5SeismicDataset
-from pipeline.inspect_preprocess import plot_diagnostic
+from pipeline.inspect_preprocess import plot_diagnostic, summarize_h5
 from pipeline.preprocess import (
     NormMode,
     PreprocessConfig,
@@ -152,23 +153,21 @@ def test_slice_window_exact_sample_indices_and_bounds():
 
 def test_apply_station_filter_keep_drop_and_mask_zeroing():
     names = ["GEA0", "GEB1", "GEC4", "GED1"]
-    geom = np.arange(12, dtype=np.float32).reshape(4, 3)
     wf = np.ones((4, 100), dtype=np.float32)
     wf[2] = np.nan  # Dead station with NaN junk
     mask = np.array([True, True, False, True])
 
-    wf_f, m_f, n_f, g_f = _apply_station_filter(wf, mask, names, geom, drop_stations=("GEC4",))
+    wf_f, m_f, n_f = _apply_station_filter(wf, mask, names, drop_stations=("GEC4",))
     assert n_f == ["GEA0", "GEB1", "GED1"]
-    assert g_f is not None
-    assert wf_f.shape == (3, 100) and g_f.shape == (3, 3)
+    assert wf_f.shape == (3, 100)
     assert m_f.tolist() == [True, True, True]
 
     # Without dropping, dead station NaN becomes exact 0.0
-    wf_z, _, _, _ = _apply_station_filter(wf, mask, names, geom)
+    wf_z, _, _ = _apply_station_filter(wf, mask, names)
     assert np.all(wf_z[2] == 0.0)
 
     with pytest.raises(ValueError, match="Unknown station"):
-        _apply_station_filter(wf, mask, names, geom, drop_stations=("NOPE",))
+        _apply_station_filter(wf, mask, names, drop_stations=("NOPE",))
 
 
 @pytest.mark.parametrize("mode", ["none", "event_rms", "channel_rms", "noise_rms"])
@@ -214,12 +213,12 @@ def test_batch_3d_matches_single_2d_exact():
         np.testing.assert_allclose(batch["noise"][b], single["noise"], rtol=1e-6, atol=1e-6)
 
 
-def test_dataset_filtering_split_phase_bucket_and_clip(tmp_path: Path) -> None:
+def test_dataset_filtering_split_phase_bucket_and_ram_guard(tmp_path: Path) -> None:
     p = tmp_path / "syn.h5"
     _make_synthetic_h5(p)
 
     # Default phases=("P", "Pn") excludes indices 3(tx), 4(N), 8(N), 11(tx) -> 8 events
-    ds_all = H5SeismicDataset(p, split="all", cache_in_memory=True)
+    ds_all = H5SeismicDataset(p, split="all")
     assert len(ds_all) == 8
 
     # Clean P+Pn: idx 0, 2, 6, 9 (idx 5 is clipped so excluded from clean!) -> 4 events
@@ -238,14 +237,22 @@ def test_dataset_filtering_split_phase_bucket_and_clip(tmp_path: Path) -> None:
     ds_empty = H5SeismicDataset(p, phases=("NONEXISTENT",))
     assert len(ds_empty) == 0
 
+    # Keeping only a dead station (S2 is False everywhere) yields 0 events cleanly
+    ds_dead = H5SeismicDataset(p, preprocess=PreprocessConfig(keep_stations=("S2",)))
+    assert len(ds_dead) == 0
+
+    # RAM guardrail triggers cleanly if estimated cache exceeds max_cache_gb
+    with pytest.raises(MemoryError, match="max_cache_gb"):
+        H5SeismicDataset(p, split="all", max_cache_gb=1e-6)
+
 
 def test_dataset_zero_idc_leakage_and_dataloader_collation(tmp_path: Path) -> None:
     p1, p2 = tmp_path / "a.h5", tmp_path / "b.h5"
     _make_synthetic_h5(p1, idc_offset=0.0)
     _make_synthetic_h5(p2, idc_offset=2.5)  # Completely different IDC labels
 
-    ds1 = H5SeismicDataset(p1, split="train", cache_in_memory=True)
-    ds2 = H5SeismicDataset(p2, split="train", cache_in_memory=False)
+    ds1 = H5SeismicDataset(p1, split="train")
+    ds2 = H5SeismicDataset(p2, split="train")
     assert len(ds1) == len(ds2) == 4
 
     for i in range(len(ds1)):
@@ -254,26 +261,30 @@ def test_dataset_zero_idc_leakage_and_dataloader_collation(tmp_path: Path) -> No
         np.testing.assert_allclose(s1["noise"].numpy(), s2["noise"].numpy(), atol=1e-6)
         assert s1["meta"]["idc_az_rad"] != s2["meta"]["idc_az_rad"]
 
-    # PyTorch default DataLoader collation works out-of-the-box, including spawn num_workers=2 AFTER ds2[0]
-    _ = ds2[0]  # Opens h5py.File handle in main process -> verifies __getstate__ pickling!
-    batch_cached = next(iter(DataLoader(ds1, batch_size=2, shuffle=False)))
-    batch_spawn = next(iter(DataLoader(ds2, batch_size=2, shuffle=False, num_workers=2)))
-    assert batch_cached["x"].shape == (2, 5, 160)
-    assert batch_cached["noise"].shape == (2, 5, 880)
-    assert batch_cached["station_mask"].shape == (2, 5)
-    assert batch_cached["true_baz_rad"].shape == (2,)
-    assert len(batch_cached["meta"]["idc_az_rad"]) == 2
-    np.testing.assert_allclose(batch_cached["x"].numpy(), batch_spawn["x"].numpy(), atol=1e-6)
+    # PyTorch default DataLoader collation works out-of-the-box and keeps meta floats float32 (MPS-safe)
+    batch = next(iter(DataLoader(ds1, batch_size=2, shuffle=False)))
+    assert batch["x"].shape == (2, 5, 160)
+    assert batch["noise"].shape == (2, 5, 880)
+    assert batch["station_mask"].shape == (2, 5)
+    assert batch["true_baz_rad"].shape == (2,)
+    assert batch["meta"]["idc_az_rad"].dtype == torch.float32
+    assert batch["meta"]["beam_snr"].dtype == torch.float32
+
+    # include_noise=False works even with normalization="noise_rms" (drops 880-sample noise tensor)
+    ds_no_noise = H5SeismicDataset(
+        p1, split="train", preprocess=PreprocessConfig(normalization="noise_rms"), include_noise=False
+    )
+    assert "noise" not in ds_no_noise[0]
 
 
-def test_dataset_subarray_summary_and_plot_diagnostic(tmp_path: Path) -> None:
+def test_dataset_subarray_summarize_h5_and_plot_diagnostic(tmp_path: Path) -> None:
     p = tmp_path / "sub.h5"
     _make_synthetic_h5(p)
     cfg = PreprocessConfig(drop_stations=("S0",), detrend_type="demean", taper_alpha=0.0, noise_win=None)
-    ds = H5SeismicDataset(p, split="all", preprocess=cfg, cache_in_memory=False, as_torch=False)
-    info = ds.summary()
+    ds = H5SeismicDataset(p, split="all", preprocess=cfg)
+    info = summarize_h5(p, drop_stations=("S0",))
 
-    # summary() must reflect the 4 retained stations (S0 dropped), never S0
+    # summarize_h5 must reflect the 4 retained stations (S0 dropped), never S0
     assert list(info["station_availability_pct"].keys()) == ["S1", "S2", "S3", "S4"]
     s0 = ds[0]
     assert s0["x"].shape == (4, 160)
@@ -282,13 +293,13 @@ def test_dataset_subarray_summary_and_plot_diagnostic(tmp_path: Path) -> None:
     # plot_diagnostic must succeed cleanly with drop_stations and no_bandpass
     out_png = tmp_path / "diag.png"
     avail = np.array(list(info["station_availability_pct"].values()), dtype=np.float64)
-    plot_diagnostic(p, int(ds.indices[0]), PreprocessConfig(drop_stations=("S0",), bandpass_enabled=False), avail, out_png)
+    plot_diagnostic(p, int(info["indices"][0]), PreprocessConfig(drop_stations=("S0",), bandpass_enabled=False), avail, out_png)
     assert out_png.is_file() and out_png.stat().st_size > 1000
 
 
 @pytest.mark.skipif(not Path("data/geres/geres_pilot_200.h5").is_file(), reason="Pilot H5 not present")
 def test_real_geres_pilot_smoke():
-    ds = H5SeismicDataset("data/geres/geres_pilot_200.h5", split="all", phases=("P", "Pn"), cache_in_memory=False)
+    ds = H5SeismicDataset("data/geres/geres_pilot_200.h5", split="all", phases=("P", "Pn"))
     assert len(ds) == 176
     s = ds[0]
     assert s["x"].shape == (25, 160)

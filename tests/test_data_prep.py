@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from obspy import Stream, Trace, UTCDateTime
 
-from data_prep.compute_qc import _compute_event_qc, compute_qc_for_h5
+from data_prep.compute_qc import _build_qc_cache, _compute_event_qc, compute_qc_for_h5
 from data_prep.geres_to_h5 import (
     ARRAY_REF_LAT,
     ARRAY_REF_LON,
@@ -36,6 +36,7 @@ def _write_minimal_h5(path: Path, n: int = 12, m: int = 4, t: int = 100) -> None
         f.attrs["fs"] = 40.0
         f.attrs["p_sample_idx"] = 50
         f.create_dataset("waveforms", data=np.zeros((n, m, t), dtype=np.float32))
+        f.create_dataset("station_mask", data=np.ones((n, m), dtype=bool))
         f.create_dataset("geom_enu_km", data=np.zeros((m, 3), dtype=np.float32))
         f.create_dataset("true_baz_rad", data=np.linspace(0, 6.0, n, dtype=np.float32))
         f.create_dataset("split", data=np.zeros(n, dtype=np.int8))
@@ -63,7 +64,7 @@ def test_validate_h5_passes_minimal_core(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "bad_case",
     [
-        "missing_geom", "nan_fs", "nan_wf", "baz_oob", "int_mask",
+        "missing_geom", "missing_mask", "nan_fs", "nan_wf", "baz_oob", "int_mask",
         "bad_extra", "all_false_mask", "dup_names", "coh_oob", "p_idx_oob", "non_str_names",
     ],
 )
@@ -73,6 +74,8 @@ def test_validate_h5_rejects_contract_violations(tmp_path: Path, bad_case: str) 
     with h5py.File(p, "a") as f:
         if bad_case == "missing_geom":
             del f["geom_enu_km"]
+        elif bad_case == "missing_mask":
+            del f["station_mask"]
         elif bad_case == "nan_fs":
             f.attrs["fs"] = float("nan")
         elif bad_case == "nan_wf":
@@ -80,13 +83,12 @@ def test_validate_h5_rejects_contract_violations(tmp_path: Path, bad_case: str) 
         elif bad_case == "baz_oob":
             h5_dataset(f, "true_baz_rad")[0] = np.float32(6.5)
         elif bad_case == "int_mask":
+            del f["station_mask"]
             f.create_dataset("station_mask", data=np.ones((10, 4), dtype=np.int8))
         elif bad_case == "bad_extra":
             f.create_group("extra").create_dataset("bad", data=np.zeros(5, dtype=np.float32))
         elif bad_case == "all_false_mask":
-            m = np.ones((10, 4), dtype=bool)
-            m[2, :] = False
-            f.create_dataset("station_mask", data=m)
+            h5_dataset(f, "station_mask")[2, :] = False
         elif bad_case == "dup_names":
             dt = h5py.string_dtype(encoding="utf-8")
             f.create_dataset("station_names", data=np.array(["A", "A", "C", "D"], dtype=object), dtype=dt)
@@ -215,18 +217,19 @@ def test_compute_reference_qc_no_mutation_and_signal_vs_noise():
 
     raw_snapshot = raw.copy()
     mask = np.ones(8, dtype=bool)
-    single_snr, beam_snr, coh = _compute_event_qc(raw, mask, fs=fs, p_sample_idx=p_idx)
+    cache = _build_qc_cache(t_len, fs, p_idx)
+    single_snr, beam_snr, coh = _compute_event_qc(raw, mask, cache)
 
     np.testing.assert_array_equal(raw, raw_snapshot)
     assert single_snr > 5.0 and beam_snr > 10.0 and coh > 0.80
 
     # Pure noise should yield low SNR and low coherence
     pure_noise = rng.normal(0.0, 1.0, size=(8, t_len)).astype(np.float32)
-    _, n_beam_snr, n_coh = _compute_event_qc(pure_noise, mask, fs=fs, p_sample_idx=p_idx)
+    _, n_beam_snr, n_coh = _compute_event_qc(pure_noise, mask, cache)
     assert n_beam_snr < 2.5 and n_coh < 0.45
 
     # < 2 valid stations returns NaNs cleanly
-    s, b, c = _compute_event_qc(raw, np.array([True] + [False] * 7), fs=fs, p_sample_idx=p_idx)
+    s, b, c = _compute_event_qc(raw, np.array([True] + [False] * 7), cache)
     assert np.isnan(s) and np.isnan(b) and np.isnan(c)
 
 

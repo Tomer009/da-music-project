@@ -26,10 +26,11 @@ DA_MUSIC/
 │   ├── geres_to_h5.py       # Stage 1: pure lossless GERES miniSEED + CSV -> raw HDF5 converter
 │   ├── compute_qc.py        # Stage 2: reusable QC tagger (beam_snr, coherence) on any raw HDF5
 │   └── geres_geometry.csv   # Authoritative 25-station FDSN IM ENU coordinates [km]
-├── pipeline/                # Plug-and-play DSP & ML blocks (see pipeline/README.md)
+├── pipeline/                # Data loading, preprocessing & experiment plumbing (see pipeline/README.md)
 │   ├── preprocess.py        # Block 1: pure DSP (detrend, taper, zero-phase bandpass, slice, norm)
 │   ├── dataset.py           # Block 1: H5SeismicDataset (PyTorch/NumPy loader + bucket filters)
-│   ├── inspect_preprocess.py# Block 1: diagnostic CLI & 3-panel visual sanity-check plotter
+│   └── inspect_preprocess.py# Block 1: diagnostic CLI & 3-panel visual sanity-check plotter
+├── doa/                     # Plug-and-play DOA algorithm building blocks & models
 │   ├── covariance/          # Upcoming: Welch cross-spectra, GRU, Spatio-Temporal Attention
 │   ├── subspace/            # Upcoming: stable Hermitian EVD
 │   ├── spectrum/            # Upcoming: 2D (az, slowness) Bartlett, Capon/MVDR, Broadband MUSIC

@@ -90,19 +90,12 @@ def _build_qc_cache(
 def _compute_event_qc(
     waveforms: np.ndarray,
     station_mask: np.ndarray,
-    fs: float,
-    p_sample_idx: int,
-    fmin: float = DEFAULT_FMIN_HZ,
-    fmax: float = DEFAULT_FMAX_HZ,
-    noise_win: tuple[float, float] = DEFAULT_NOISE_WIN,
-    signal_win: tuple[float, float] = DEFAULT_SIGNAL_WIN,
-    max_lag_sec: float = DEFAULT_MAX_LAG_SEC,
-    _cache: _QCCache | None = None,
+    cache: _QCCache,
 ) -> tuple[float, float, float]:
     """Compute reference QC metrics on a TEMPORARY filtered copy (never mutates input).
 
     Steps (upgraded from Malaak's validated QC with non-circular beam alignment):
-      1. Linear detrend + demean + cosine taper + zero-phase 4-pole Butterworth.
+      1. Linear detrend (removes slope + mean) + cosine taper + zero-phase 4-pole Butterworth.
       2. Compute median single-element RMS SNR (``signal_win`` vs ``noise_win``).
       3. Align each station to the peak-energy reference station via demeaned
          normalized cross-correlation within ``+/- max_lag_sec`` -> ``coherence``.
@@ -111,21 +104,16 @@ def _compute_event_qc(
       4. Stack aligned stations for both signal and noise -> ``beam_snr``.
     """
     valid = waveforms[station_mask].astype(np.float64, copy=True)
-    n_el, t_len = valid.shape
+    n_el, _ = valid.shape
     if n_el < 2:
         return float("nan"), float("nan"), float("nan")
 
-    c = _cache or _build_qc_cache(
-        t_len, fs, p_sample_idx, fmin, fmax, noise_win, signal_win, max_lag_sec=max_lag_sec
-    )
-
     valid = detrend(valid, axis=1, type="linear")
-    valid -= valid.mean(axis=1, keepdims=True)
-    valid *= c.taper[None, :]
-    valid = sosfiltfilt(c.sos, valid, axis=1)
+    valid *= cache.taper[None, :]
+    valid = sosfiltfilt(cache.sos, valid, axis=1)
 
-    noi = valid[:, c.n0 : c.n1]
-    sig = valid[:, c.s0 : c.s1]
+    noi = valid[:, cache.n0 : cache.n1]
+    sig = valid[:, cache.s0 : cache.s1]
 
     rms_sig = np.sqrt(np.mean(sig**2, axis=1))
     rms_noi = np.sqrt(np.mean(noi**2, axis=1))
@@ -141,19 +129,19 @@ def _compute_event_qc(
     ref = sig_u[ref_idx]
 
     # Vectorized zero-padded cross-correlation over lags [-max_lag, +max_lag].
-    pad = np.pad(sig_u, ((0, 0), (c.max_lag, c.max_lag)), mode="constant")
+    pad = np.pad(sig_u, ((0, 0), (cache.max_lag, cache.max_lag)), mode="constant")
     windows = sliding_window_view(pad, sig_u.shape[1], axis=1)  # (n_el, 2*max_lag+1, L_sig)
     cc = np.einsum("nkl,l->nk", windows, ref)
     best_k = np.argmax(cc, axis=1)
-    lags = best_k - c.max_lag
+    lags = best_k - cache.max_lag
 
     peak_vals = np.abs(cc[np.arange(n_el), best_k])
     coherence = float(np.mean(np.delete(peak_vals, ref_idx)))
 
     # Non-circular delay-and-sum directly inside the full filtered buffer (zero wrap distortion).
-    l_sig, l_noi = c.s1 - c.s0, c.n1 - c.n0
-    sig_idx = (c.s0 + lags)[:, None] + np.arange(l_sig)[None, :]
-    noi_idx = (c.n0 + lags)[:, None] + np.arange(l_noi)[None, :]
+    l_sig, l_noi = cache.s1 - cache.s0, cache.n1 - cache.n0
+    sig_idx = (cache.s0 + lags)[:, None] + np.arange(l_sig)[None, :]
+    noi_idx = (cache.n0 + lags)[:, None] + np.arange(l_noi)[None, :]
     rows = np.arange(n_el)[:, None]
     b_sig = valid[rows, sig_idx].mean(axis=0)
     b_noi = valid[rows, noi_idx].mean(axis=0)
@@ -161,6 +149,17 @@ def _compute_event_qc(
     rms_bn = float(np.sqrt(np.mean(b_noi**2)))
     beam_snr = float(np.sqrt(np.mean(b_sig**2)) / rms_bn) if rms_bn > 0.0 else float("nan")
     return single_snr, beam_snr, coherence
+
+
+def _write_f32_dataset(group: h5py.Group, name: str, arr: np.ndarray) -> None:
+    """Write a float32 dataset in-place if shape/dtype already match, avoiding HDF5 dead bytes."""
+    if name in group:
+        existing = group[name]
+        if isinstance(existing, h5py.Dataset) and existing.shape == arr.shape and existing.dtype == np.float32:
+            existing[:] = arr
+            return
+        del group[name]
+    group.create_dataset(name, data=arr, dtype=np.float32)
 
 
 def compute_qc_for_h5(
@@ -180,8 +179,8 @@ def compute_qc_for_h5(
         fs = h5_attr_float(f, "fs")
         p_idx = h5_attr_int(f, "p_sample_idx")
         wf_ds = h5_dataset(f, "waveforms")
-        n_events, n_stations, t_len = wf_ds.shape
-        mask_ds = h5_dataset(f, "station_mask") if "station_mask" in f else None
+        mask_ds = h5_dataset(f, "station_mask")
+        n_events, _, t_len = wf_ds.shape
 
         cache = _build_qc_cache(
             t_len, fs, p_idx, fmin=fmin, fmax=fmax,
@@ -195,31 +194,21 @@ def compute_qc_for_h5(
         for i0 in tqdm(range(0, n_events, batch_size), desc="Compute QC"):
             i1 = min(i0 + batch_size, n_events)
             wf_chunk = np.asarray(wf_ds[i0:i1], dtype=np.float32)
-            mask_chunk = (
-                np.asarray(mask_ds[i0:i1], dtype=bool)
-                if mask_ds is not None
-                else np.ones((i1 - i0, n_stations), dtype=bool)
-            )
+            mask_chunk = np.asarray(mask_ds[i0:i1], dtype=bool)
             for k in range(i1 - i0):
-                s_snr, b_snr, coh = _compute_event_qc(
-                    wf_chunk[k], mask_chunk[k], fs=fs, p_sample_idx=p_idx, _cache=cache
-                )
+                s_snr, b_snr, coh = _compute_event_qc(wf_chunk[k], mask_chunk[k], cache)
                 single_snr[i0 + k] = s_snr
                 beam_snr[i0 + k] = b_snr
                 coherence[i0 + k] = coh
 
-        # Overwrite cleanly so re-running with a new frequency band always works.
-        for name, arr in [("beam_snr", beam_snr), ("coherence", coherence)]:
-            if name in f:
-                del f[name]
-            f.create_dataset(name, data=arr, dtype=np.float32)
+        # Write in-place when re-running on an existing HDF5 (zero orphaned free-space growth).
+        _write_f32_dataset(f, "beam_snr", beam_snr)
+        _write_f32_dataset(f, "coherence", coherence)
 
         extra = f["extra"] if "extra" in f else f.create_group("extra")
         if not isinstance(extra, h5py.Group):
             raise TypeError("'extra' must be an HDF5 group")
-        if "single_snr" in extra:
-            del extra["single_snr"]
-        extra.create_dataset("single_snr", data=single_snr, dtype=np.float32)
+        _write_f32_dataset(extra, "single_snr", single_snr)
 
         # Record exact QC provenance in root attrs.
         f.attrs["qc_fmin_hz"] = float(fmin)

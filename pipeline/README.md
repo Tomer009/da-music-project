@@ -4,19 +4,19 @@ Every block in `pipeline/` lives in its own compact, single-responsibility file 
 
 ## Current Status
 - **Block 1 (Complete):** [preprocess.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/preprocess.py) (pure DSP) + [dataset.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/dataset.py) (`H5SeismicDataset`) + [inspect_preprocess.py](file:///Users/tomerbachar/Desktop/DA_MUSIC/pipeline/inspect_preprocess.py) (diagnostic CLI & plotter)
-- **Upcoming Blocks:** `covariance/` (Welch SCM, GRU, Attention) → `subspace/` (EVD) → `spectrum/` (Bartlett, Capon, Broadband MUSIC) → `peaks/` (Classical, MLP) → `metrics.py` & `runner.py`.
+- **Upcoming:** `doa/` algorithm blocks (`covariance/` → `subspace/` → `spectrum/` → `peaks/`) + `pipeline/metrics.py` & `pipeline/runner.py`.
 
 ---
 
 ## Block 1: `preprocess.py` & `dataset.py`
 
 ### Ordered DSP Flow (`preprocess_waveforms`)
-1. **Station / Subarray Filter (`apply_station_filter`):** Optional `keep_stations` / `drop_stations` sliced consistently across `waveforms`, `station_mask`, `station_names`, and `geom_enu_km`. Any masked channel (`station_mask == False`) is sanitized to exact `0.0` before DSP.
-2. **Detrend (`float64`):** Linear detrend + residual demean on the full 60 s window (prevents IIR accumulator drift).
+1. **Station / Subarray Filter (`_apply_station_filter`):** Optional `keep_stations` / `drop_stations` sliced consistently across `waveforms`, `station_mask`, and `station_names` (`dataset.py` slices `geom_enu_km` once via `resolve_station_indices`). Any masked channel (`station_mask == False`) is sanitized to exact `0.0` before DSP.
+2. **Detrend (`float64`):** Linear detrend (removes slope + mean) on the full 60 s window (prevents IIR accumulator drift).
 3. **Taper BEFORE Bandpass:** Tukey cosine taper (`alpha=0.10` → 5% on each end = `[-30, -27]` s and `[+27, +30]` s). Both `noise_win=(-25, -3)` s and `signal_win=(-0.5, 3.5)` s sit completely inside the flat `1.0` plateau, preventing filter edge ringing without distorting the P arrival.
 4. **Zero-Phase Butterworth Bandpass:** 4-pole-per-edge SOS filter applied forward + backward (`sosfiltfilt`) so inter-station arrival delays $\tau_m$ and `p_sample_idx` suffer **zero phase shift**. Default `1.5–6.0 Hz` (override with `0.8–3.0 Hz` for teleseismic P studies).
-5. **Exact Window Slicing (`slice_window`):** Cuts `signal_win` (`(-0.5, 3.5)` s → `160` samples @ 40 Hz) and optional `noise_win` (`(-25.0, -3.0)` s → `880` samples @ 40 Hz).
-6. **Mask-Safe Normalization (`normalize_waveforms`):** Computed strictly over valid stations (`station_mask == True`); the same scale is applied to `noise` so SNR ratios stay physically consistent.
+5. **Exact Window Slicing (`_slice_window`):** Cuts `signal_win` (`(-0.5, 3.5)` s → `160` samples @ 40 Hz) and optional `noise_win` (`(-25.0, -3.0)` s → `880` samples @ 40 Hz).
+6. **Mask-Safe Normalization (`_normalize_waveforms`):** Computed strictly over valid stations (`station_mask == True`); the same scale is applied to `noise` so SNR ratios stay physically consistent.
 
 | Mode | Formula (valid stations $m \in V_i$) | Best Use Case |
 |---|---|---|
@@ -26,6 +26,8 @@ Every block in `pipeline/` lives in its own compact, single-responsibility file 
 | `"none"` | Unscaled | Raw physical units for classical checks. |
 
 ### Dataset Contract (`H5SeismicDataset`)
+Preprocesses selected events once in L2-friendly chunks (`_CHUNK_SIZE=64`) and keeps compact `float32` PyTorch tensors in RAM (with a `max_cache_gb=4.0` safety guard; pass `include_noise=False` in neural training to save ~85% RAM, and use `DataLoader(..., num_workers=0)` on macOS).
+
 Default filtering: **`phases=("P", "Pn")`** (excludes noise triggers `N` and ambiguous `tx`), with evaluation buckets:
 - **`"all"`**: all selected phases
 - **`"clean"`**: `beam_snr >= 4.0`, `coherence >= 0.5`, and `~clipped`

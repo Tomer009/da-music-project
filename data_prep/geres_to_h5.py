@@ -38,7 +38,6 @@ from obspy.geodetics import gps2dist_azimuth
 from tqdm import tqdm
 
 from data_prep.schema import (
-    SCHEMA_VERSION,
     assign_stratified_splits,
     validate_h5,
     wrap_rad_float32,
@@ -235,7 +234,7 @@ def _write_metadata_datasets(
     f.create_dataset("true_baz_rad", data=true_baz, dtype=np.float32)
     f.create_dataset("split", data=splits, dtype=np.int8)
 
-    # Tier 2 Standard Optional (station_mask already streamed)
+    # Tier 2 Standard Optional
     f.create_dataset("station_names", data=np.array(station_names, dtype=object), dtype=str_dt)
     f.create_dataset("idc_az_rad", data=wrap_rad_float32([r["idc_az_rad"] for r in meta_rows]), dtype=np.float32)
     f.create_dataset("idc_slow_skm", data=np.array([r["idc_slow_skm"] for r in meta_rows], dtype=np.float32))
@@ -306,7 +305,6 @@ def convert_geres_to_h5(
     total_target = max_events if max_events > 0 else len(catalog)
 
     with _atomic_path(out_path) as tmp_path, h5py.File(tmp_path, "w") as f:
-        f.attrs["schema_version"] = SCHEMA_VERSION
         f.attrs["dataset"] = "GERES2025"
         f.attrs["fs"] = float(fs)
         f.attrs["p_sample_idx"] = int(p_sample_idx)

@@ -5,13 +5,13 @@ All downstream pipeline blocks read ONLY this contract, making datasets
 
 Tier 1 - Core (required in every HDF5 file):
     waveforms      (N, M, T)  float32  Raw un-filtered sensor recordings
+    station_mask   (N, M)     bool     True where sensor m is valid for event i (>=1 True/event)
     geom_enu_km    (M, 3)     float32  Sensor [East, North, Up] coordinates [km]
     true_baz_rad   (N,)       float32  Ground-truth back-azimuth [0, 2*pi) [rad]
     split          (N,)       int8     0=train, 1=val, 2=test
     attrs: fs (float > 0), p_sample_idx (int in [0, T))
 
 Tier 2 - Standard Optional (used automatically when present):
-    station_mask   (N, M)     bool     True where sensor m is valid for event i
     station_names  (M,)       str      Unique canonical sensor names
     idc_az_rad     (N,)       float32  External benchmark azimuth (NEVER model input)
     idc_slow_skm   (N,)       float32  External benchmark slowness [s/km] (NEVER input)
@@ -34,18 +34,23 @@ import h5py
 import numpy as np
 from numpy.typing import ArrayLike
 
-SCHEMA_VERSION = "1.0"
 TWO_PI = 2.0 * np.pi
 
+# Integer codes for dataset splits stored as a compact int8 array in HDF5
+# (arbitrary 0-indexed order matching the ML workflow: train -> val -> test).
+# Baking splits into the .h5 file ensures all classical and neural runs evaluate
+# on the exact same events with zero data leakage.
 SPLIT_TRAIN = 0
 SPLIT_VAL = 1
 SPLIT_TEST = 2
 
-CORE_DATASETS = ("waveforms", "geom_enu_km", "true_baz_rad", "split")
-REQUIRED_ATTRS = ("fs", "p_sample_idx")
+# Tier-1 required entries checked by validate_h5(). HDF5 stores array data under
+# f[name] and scalar metadata under f.attrs[name], so both are checked separately.
+_REQUIRED_DATASETS = ("waveforms", "station_mask", "geom_enu_km", "true_baz_rad", "split")
+_REQUIRED_ATTRS = ("fs", "p_sample_idx")
 
-STANDARD_OPTIONAL_DATASETS = (
-    "station_mask",
+# Tier-2 optional datasets validated when present in an HDF5 file.
+_OPTIONAL_DATASETS = (
     "station_names",
     "idc_az_rad",
     "idc_slow_skm",
@@ -56,6 +61,13 @@ STANDARD_OPTIONAL_DATASETS = (
     "event_id",
     "origin_id",
 )
+
+
+# ---------------------------------------------------------------------------
+# Typed HDF5 access helpers
+# ---------------------------------------------------------------------------
+# h5py returns broad union types (Dataset | Group | Datatype) and NumPy scalars.
+# These thin wrappers keep static type-checking clean and fail fast at runtime.
 
 
 def h5_dataset(group: h5py.Group, name: str) -> h5py.Dataset:
@@ -172,21 +184,24 @@ def assign_stratified_splits(
     return splits
 
 
-def validate_h5(path: str | Path, check_chunk_size: int = 256) -> dict[str, Any]:
+def validate_h5(
+    path: str | Path, check_chunk_size: int = 256, check_waveforms: bool = True
+) -> dict[str, Any]:
     """Validate that an HDF5 file strictly conforms to the canonical 3-tier schema.
 
-    Checks attributes, shapes, dtypes, value ranges, and chunk-wise waveform finiteness.
-    Raises ValueError on any contract violation and returns a concise summary dict.
+    Checks attributes, shapes, dtypes, value ranges, and (when ``check_waveforms=True``)
+    chunk-wise waveform finiteness. Raises ValueError on any contract violation.
     """
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"HDF5 file not found: {path}")
 
     with h5py.File(path, "r") as f:
-        for attr in REQUIRED_ATTRS:
+        # 1. Tier-1 required scalar attributes (f.attrs) and core arrays (f[...]).
+        for attr in _REQUIRED_ATTRS:
             if attr not in f.attrs:
                 raise ValueError(f"Missing required root attribute: '{attr}'")
-        for ds_name in CORE_DATASETS:
+        for ds_name in _REQUIRED_DATASETS:
             if ds_name not in f:
                 raise ValueError(f"Missing required core dataset: '{ds_name}'")
 
@@ -207,10 +222,17 @@ def validate_h5(path: str | Path, check_chunk_size: int = 256) -> dict[str, Any]
             raise ValueError(f"'p_sample_idx'={p_idx} out of range [0, {t})")
 
         # Chunk-wise waveform finiteness check (constant RAM even for multi-GB files).
-        for i0 in range(0, n, check_chunk_size):
-            chunk = np.asarray(wf[i0 : i0 + check_chunk_size])
-            if not np.all(np.isfinite(chunk)):
-                raise ValueError(f"'waveforms' contains non-finite values in slice [{i0}:{i0 + len(chunk)}]")
+        if check_waveforms:
+            for i0 in range(0, n, check_chunk_size):
+                chunk = np.asarray(wf[i0 : i0 + check_chunk_size])
+                if not np.all(np.isfinite(chunk)):
+                    raise ValueError(f"'waveforms' contains non-finite values in slice [{i0}:{i0 + len(chunk)}]")
+
+        mask_ds = h5_dataset(f, "station_mask")
+        if mask_ds.shape != (n, m) or mask_ds.dtype != np.bool_:
+            raise ValueError(f"'station_mask' must be bool ({n}, {m}), got {mask_ds.dtype} {mask_ds.shape}")
+        if not np.all(np.any(np.asarray(mask_ds[:]), axis=1)):
+            raise ValueError("'station_mask' has at least one event with zero valid stations")
 
         geom_ds = h5_dataset(f, "geom_enu_km")
         if not np.issubdtype(geom_ds.dtype, np.floating):
@@ -235,18 +257,14 @@ def validate_h5(path: str | Path, check_chunk_size: int = 256) -> dict[str, Any]
         if bad_splits:
             raise ValueError(f"'split' contains invalid labels: {bad_splits}")
 
+        # 2. Tier-2 standard optional datasets (checked only when present).
         optional_present: list[str] = []
-        for name in STANDARD_OPTIONAL_DATASETS:
+        for name in _OPTIONAL_DATASETS:
             if name not in f:
                 continue
             optional_present.append(name)
             ds = h5_dataset(f, name)
-            if name == "station_mask":
-                if ds.shape != (n, m) or ds.dtype != np.bool_:
-                    raise ValueError(f"'station_mask' must be bool ({n}, {m}), got {ds.dtype} {ds.shape}")
-                if not np.all(np.any(np.asarray(ds[:]), axis=1)):
-                    raise ValueError("'station_mask' has at least one event with zero valid stations")
-            elif name == "station_names":
+            if name == "station_names":
                 if ds.shape != (m,):
                     raise ValueError(f"'station_names' must have shape ({m},), got {ds.shape}")
                 if h5py.check_string_dtype(ds.dtype) is None:
@@ -267,6 +285,7 @@ def validate_h5(path: str | Path, check_chunk_size: int = 256) -> dict[str, Any]
             elif ds.shape != (n,):
                 raise ValueError(f"'{name}' must have shape ({n},), got {ds.shape}")
 
+        # 3. Tier-3 dataset-specific extras under /extra/<name>.
         extras_present: list[str] = []
         if "extra" in f:
             extra_grp = f["extra"]
