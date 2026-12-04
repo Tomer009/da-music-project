@@ -216,7 +216,12 @@ def main() -> None:
     parser.add_argument("--drop-stations", nargs="*", default=None)
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "mps"])
     parser.add_argument("--out-csv", default=None)
+    parser.add_argument("--out-log", default=None, help="Optional path to save the printed evaluation report.")
     args = parser.parse_args()
+
+    if args.out_csv is not None and args.out_log is not None:
+        if Path(args.out_csv).resolve() == Path(args.out_log).resolve():
+            parser.error("--out-csv and --out-log must point to different files.")
 
     phases: list[str] | None = (
         None if args.phases.lower() == "all" else [p.strip() for p in args.phases.split(",") if p.strip()]
@@ -242,14 +247,20 @@ def main() -> None:
     )
     elapsed = time.perf_counter() - t0
     n_events = int(rows[0]["n"]) if rows else 0
-    print(
+    report = (
         f"Classical DOA Eval | h5={args.h5} | split={args.split} | N={n_events} | "
         f"band=[{args.fmin:.2f}, {args.fmax:.2f}] Hz | norm={args.norm} | "
-        f"device={dev} | elapsed={elapsed:.2f}s\n"
+        f"device={dev} | elapsed={elapsed:.2f}s\n\n"
+        f"{format_metrics_table(rows)}"
     )
-    print(format_metrics_table(rows))
     if args.out_csv is not None:
-        print(f"\nSaved metrics CSV -> {args.out_csv}")
+        report += f"\n\nSaved metrics CSV -> {args.out_csv}"
+    print(report)
+    if args.out_log is not None:
+        out_log = Path(args.out_log)
+        out_log.parent.mkdir(parents=True, exist_ok=True)
+        out_log.write_text(report + "\n", encoding="utf-8")
+        print(f"\nSaved run log -> {out_log}")
 
 
 if __name__ == "__main__":

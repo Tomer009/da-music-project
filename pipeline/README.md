@@ -62,7 +62,7 @@ Pure NumPy/PyTorch circular DOA metric module with zero HDF5 or DataLoader coupl
 - `evaluate_predictions(...)` & `format_metrics_table(rows)`: evaluates all methods across QC buckets against both `true_baz_rad` (with an `"IDC"` comparison row) and `idc_az_rad`/`idc_slow_skm`, rendering aligned Markdown tables.
 
 ### Classical Evaluation CLI (`runner.py`)
-Runs batched classical 2D DOA evaluation (`BartlettBeamformer`, `CaponBeamformer`, `BroadbandMUSIC`) on any split of a canonical HDF5 file (defaults to `--split val` so `test` stays untouched during tuning), prints formatted tables, and optionally exports CSV via `--out-csv`.
+Runs batched classical 2D DOA evaluation (`BartlettBeamformer`, `CaponBeamformer`, `BroadbandMUSIC`) on any split of a canonical HDF5 file (defaults to `--split val` so `test` stays untouched during tuning), prints formatted tables, and optionally exports CSV via `--out-csv` and the printed report via `--out-log`.
 
 ---
 
@@ -79,7 +79,7 @@ Runs batched classical 2D DOA evaluation (`BartlettBeamformer`, `CaponBeamformer
 .venv/bin/python -m pipeline.inspect_preprocess --h5 data/geres/geres_raw.h5 --fmin 0.8 --fmax 3.0 --drop-stations GEC4 --plot
 
 # Evaluate classical 2D DOA baselines on the validation split (auto CPU/MPS)
-.venv/bin/python -m pipeline.runner --h5 data/geres/geres_raw.h5 --split val --out-csv results/val_classical.csv
+.venv/bin/python -m pipeline.runner --h5 data/geres/geres_raw.h5 --split val --out-csv results/val_classical.csv --out-log results/val_classical.log
 
 # Teleseismic band / harmonic MUSIC ablation on pilot dataset
 .venv/bin/python -m pipeline.runner --h5 data/geres/geres_pilot_200.h5 --split all --fmin 0.8 --fmax 3.0 --music-mode harmonic

@@ -19,7 +19,7 @@ from pipeline.metrics import (
     format_metrics_table,
     wrap_error_rad,
 )
-from pipeline.runner import run_classical_eval
+from pipeline.runner import main as runner_main, run_classical_eval
 
 
 def test_wrap_error_rad_boundaries_and_nan_without_warnings() -> None:
@@ -294,3 +294,32 @@ def test_runner_tier1_h5_without_idc_omits_idc_rows(tmp_path: Path) -> None:
     assert len(rows) > 0
     assert all(r["reference"] == "true" for r in rows)
     assert all(r["method"] != "IDC" for r in rows)
+
+
+def test_runner_cli_saves_report_and_still_prints_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    h5_path = tmp_path / "synth_geres.h5"
+    out_log = tmp_path / "logs" / "classical_eval.log"
+    _make_plane_wave_h5(h5_path)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "pipeline.runner",
+            "--h5",
+            str(h5_path),
+            "--split",
+            "val",
+            "--device",
+            "cpu",
+            "--out-log",
+            str(out_log),
+        ],
+    )
+
+    runner_main()
+
+    console = capsys.readouterr().out
+    log = out_log.read_text(encoding="utf-8")
+    assert "Classical DOA Eval" in console
+    assert "Classical DOA Eval" in log
+    assert "RMSPE" in log
+    assert "Saved run log ->" in console
